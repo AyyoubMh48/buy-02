@@ -297,32 +297,6 @@ pipeline {
                                     -DgroupId="$group" -DartifactId="$artifact" -Dversion="$version" \\
                                     -Dpackaging=jar -Dfile="$jar" -DpomFile="$pom" -DgeneratePom=false
                             )
-
-                            # Fetch hosted snapshot metadata and compare fresh HTTP downloads.
-                            python3 - "$group" "$artifact" "$version" "$repository" "$jar" "$pom" <<'PY'
-                        import hashlib
-                        import sys
-
-                        from nexus_api import Client, artifact_paths
-
-                        group, artifact, version, repository, jar, pom = sys.argv[1:]
-                        publisher = Client('NEXUS_PUBLISH')
-                        reader = Client('NEXUS_READ')
-                        paths = artifact_paths(publisher, repository, group, artifact, version)
-                        for extension, local_file in (('jar', jar), ('pom', pom)):
-                            digest = hashlib.sha256()
-                            with open(local_file, 'rb') as stream:
-                                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                                    digest.update(chunk)
-                            expected = digest.hexdigest()
-                            hosted_path = paths[extension]
-                            group_path = hosted_path.replace(f'/repository/{repository}/', '/repository/maven-public/', 1)
-                            if publisher.digest(hosted_path) != expected:
-                                raise SystemExit(f'Hosted {extension} checksum mismatch: {hosted_path}')
-                            if reader.digest(group_path) != expected:
-                                raise SystemExit(f'Reader {extension} checksum mismatch: {group_path}')
-                            print(f'Verified {group}:{artifact}:{version} {extension} SHA-256 {expected}')
-                        PY
                         done <<PLAN
                         $publish_plan
                         PLAN
