@@ -1,5 +1,6 @@
 """Credential loader safety checks; use only synthetic test values."""
 import io
+import os
 import contextlib
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
