@@ -143,9 +143,7 @@ def finish(values):
     if not os.environ.get('MAVEN_BIN') and shutil.which('mvn'):
         os.environ['MAVEN_BIN'] = shutil.which('mvn')
     admin = Client()
-    eula = admin.json('GET', '/system/eula')
-    if not eula.get('accepted'):
-        raise NexusError('Accept the Nexus EULA in your private browser first, then rerun with --reuse --finish.')
+    admin.require_eula()
     repositories = admin.json('GET', '/repositories')
     users = admin.json('GET', '/security/users')
     roles = admin.json('GET', '/security/roles')

@@ -173,13 +173,21 @@ Open **http://localhost:9000**. On a fresh instance sign in with `admin` / `admi
 change the password, then open **My Account → Security → Generate Tokens**.
 Generate an administrator **User Token** (not a Project Analysis Token).
 
-Save it using the hidden prompt:
+Save it using this hidden Bash prompt. This also works when your terminal uses
+Zsh. Pressing Enter without a token leaves the existing file intact.
 
 ```bash
-read -rsp 'SonarQube administrator User Token: ' buy02_sonar_token; echo
-printf '%s\n' "$buy02_sonar_token" > jenkins-lab/jenkins-secrets/sonar-bootstrap-token
-unset buy02_sonar_token
-chmod 600 jenkins-lab/jenkins-secrets/sonar-bootstrap-token
+bash -c '
+  read -r -s -p "SonarQube administrator User Token: " token || exit 1
+  printf "\n"
+  if [ -z "$token" ]; then
+    echo "Enter a SonarQube administrator User Token." >&2
+    exit 1
+  fi
+  umask 077
+  file=jenkins-lab/jenkins-secrets/sonar-bootstrap-token
+  printf "%s\n" "$token" > "$file" && chmod 600 "$file"
+'
 ```
 
 Provision the seven projects, analysis tokens, exact project keys and internal
@@ -207,6 +215,9 @@ socket and host IPv4 address, and starts Jenkins without privileged DinD. Its
 private host settings are saved in `.local/jenkins-host.env`. This Linux setup uses
 one local Docker daemon; run trusted team builds only. If automatic address
 selection is wrong, rerun with `JENKINS_TEST_HOST=<reachable-host-ip>`.
+Compose may report the running SonarQube and PostgreSQL containers as orphans
+because Jenkins uses a separate Compose file in the same project. Keep those
+containers running for the quality gates.
 
 Open **http://localhost:8085**, username **`admin`**, with the password from step 2.
 Check that these jobs exist:
@@ -240,8 +251,8 @@ analyses/gates, Docker image packaging, deployment and container health checks.
 Images use the Jenkins build number. A failing test/gate prevents later deployment.
 Use **Build Now** to deploy the application. Scheduled runs skip deployment.
 
-When it finishes, check **Deploy** and **Post-Deployment Health Check** are both
-**SUCCESS**, then open **https://localhost:4300**. The first visit may require
+When it finishes, check that **Deploy** succeeded, then open
+**https://localhost:4300**. The first visit may require
 accepting the local certificate. Confirm catalog requests actually work; container
 health alone does not verify API access.
 
@@ -447,54 +458,46 @@ docker compose -p nexus -f nexus/docker-compose.yml exec -T nexus id
 
 Nexus should be writable and run as the non-root user with UID `200`. The
 `buy02-nexus-data` volume retains repositories and artifacts between restarts.
-For a fresh instance, use the automated credential setup in step 2 before
-signing in. If you prefer to set up Nexus manually, read the initial password
-from the container.
-
-```bash
-docker compose -p nexus -f nexus/docker-compose.yml exec -T nexus cat /nexus-data/admin.password
-```
-
-Open [Nexus](http://127.0.0.1:8081) and sign in as `admin` with the password
-printed by the command. Follow the setup wizard to choose a new password, accept
-the license agreement and disable anonymous access. Use the new password for
-subsequent sign-ins.
-See the [Maven runbook](docs/NEXUS_MAVEN_RUNBOOK.md#fresh-clone-onboarding-for-teammates).
 
 ### 2. Set up Maven repositories
 
-Once a fresh Nexus instance is healthy, run the helper before first login. It
-uses `admin`, `buy02-reader` and `buy02-publisher` and generates a separate
-password for each account without prompting. It reads the initial Nexus password
-privately, changes it and saves the new credentials to a file with mode `0600`.
+**If Nexus is already initialized and you have a working credential file**, set
+the path to that file. This also replaces any path left over from a failed
+bootstrap attempt.
 
 ```bash
-python3 scripts/nexus/setup_credentials.py \
-  --bootstrap --generate --url http://127.0.0.1:8081 --file /tmp/buy02-nexus-team.env
+export NEXUS_MAVEN_ENV=/tmp/buy02-nexus-team.env
 ```
 
-If the credential file already exists for this instance, load it below. If
-Nexus is already initialized and you still need the file, omit `--bootstrap`.
-The helper uses `NEXUS_ADMIN_PASSWORD` if it is set or prompts privately for your
-current admin password. It generates both Maven service passwords automatically.
-If a default Maven service account already exists, use the interactive helper
-without `--generate` to supply its existing credentials or choose a new account.
+**If Nexus is fresh**, run the bootstrap block below. It checks for the
+initial administrator password before choosing a new credential path.
 
 ```bash
-python3 scripts/nexus/setup_credentials.py \
-  --generate --url http://127.0.0.1:8081 --file /tmp/buy02-nexus-team.env
+if docker exec buy02-nexus test -s /nexus-data/admin.password; then
+  export NEXUS_MAVEN_ENV="$(mktemp -d /tmp/buy02-nexus.XXXXXX)/maven.env"
+  python3 scripts/nexus/setup_credentials.py --bootstrap --generate \
+    --url http://127.0.0.1:8081 --file "$NEXUS_MAVEN_ENV"
+else
+  echo "Initial Nexus password unavailable. Use the existing credential file."
+fi
 ```
+
+If you already set the admin password in the browser and need to create the
+file, omit `--bootstrap` to use your current password. If the Maven accounts
+already exist, run the helper interactively without `--generate` and supply the
+matching passwords. Use an unused path when creating a file.
 
 ```bash
 set -a
-source /tmp/buy02-nexus-team.env
+source "${NEXUS_MAVEN_ENV:?Set the path to your Nexus Maven credential file first}"
 set +a
 ```
 
-On a fresh instance, display the generated admin password with
-`printf '%s\n' "$NEXUS_ADMIN_PASSWORD"`, sign in as `admin` at
-[Nexus](http://127.0.0.1:8081), accept the license agreement and disable anonymous
-access. Then preview the Maven configuration.
+Sign in as `admin` at [Nexus](http://127.0.0.1:8081) using the password in the
+private file. Accept the Sonatype EULA in the browser, then complete the setup
+wizard with anonymous access disabled. Keep the existing admin password so the
+file still matches. Nexus can report HTTP 200 for its health endpoint while
+returning HTTP 403 for artifact requests until the EULA is accepted.
 
 ```bash
 python3 scripts/nexus/manage.py provision
@@ -505,6 +508,7 @@ Review the plan, then apply and verify it.
 ```bash
 python3 scripts/nexus/manage.py provision --apply
 python3 scripts/nexus/manage.py verify-config
+python3 scripts/nexus/manage.py verify-access
 ```
 
 | Repository | Use |
@@ -516,8 +520,8 @@ python3 scripts/nexus/manage.py verify-config
 
 ### 3. Publish, retrieve and verify Maven artifacts
 
-On eligible main builds, Jenkins publishes the existing backend JARs and
-original POMs with Maven's `deploy-file` goal after the SonarQube Quality Gates.
+On eligible main builds, Jenkins runs Maven's `deploy` phase after the
+SonarQube Quality Gates.
 For manual publishing, load the Buy02 application environment if needed for
 tests. `manage.py publish` builds and tests the services using
 `nexus/maven/settings.xml`. Use an empty local Maven cache to demonstrate
@@ -525,57 +529,77 @@ dependency downloads through `maven-public`.
 
 ```bash
 export NEXUS_MAVEN_CACHE="$(mktemp -d)"
-python3 scripts/nexus/manage.py publish all
-python3 scripts/nexus/manage.py verify-artifact discovery --local
-python3 scripts/nexus/manage.py resolve discovery --version 0.0.1-SNAPSHOT
+python3 scripts/nexus/manage.py publish product-service
+python3 scripts/nexus/manage.py verify-artifact product-service --local
+export NEXUS_MAVEN_CACHE="$(mktemp -d)"
+python3 scripts/nexus/manage.py resolve product-service --version 0.0.1-SNAPSHOT
 python3 scripts/nexus/manage.py cache
 unset NEXUS_MAVEN_CACHE
 ```
 
 Check that the JAR and POM checksums match and the dependency is visible in
 `maven-central`. To demonstrate version retrieval, use a separate test checkout
-and two unused versions. For example, publish `discovery` twice with distinct
-versions, then resolve both and verify that the older artifact is still available.
+and two unused versions. Leave Discovery's Jenkins release version available
+for the CI demo. Replace the example versions below if they already exist.
 
 ```bash
-python3 scripts/nexus/manage.py set-version discovery 0.1.0
+python3 scripts/nexus/manage.py set-version discovery 0.1.2
 python3 scripts/nexus/manage.py publish discovery
-python3 scripts/nexus/manage.py set-version discovery 0.1.1
+python3 scripts/nexus/manage.py set-version discovery 0.1.3
 python3 scripts/nexus/manage.py publish discovery
-python3 scripts/nexus/manage.py resolve discovery --version 0.1.0
-python3 scripts/nexus/manage.py resolve discovery --version 0.1.1
+export NEXUS_MAVEN_CACHE="$(mktemp -d)"
+python3 scripts/nexus/manage.py resolve discovery --version 0.1.2
+python3 scripts/nexus/manage.py resolve discovery --version 0.1.3
+unset NEXUS_MAVEN_CACHE
 ```
 
 ### 4. Publish and retrieve Docker images
 
-Create the private Docker credential file once. Use the default usernames and
-press Enter at the password prompts to generate passwords for new accounts.
+Reuse `.local/nexus-docker.env` if it contains the intended account credentials.
+If the file is missing, use the default usernames, enter an email address for
+each account, and press Enter at the password prompts to generate passwords.
 Keep the Maven credentials loaded for repository provisioning.
 
 ```bash
-python3 scripts/nexus/setup_docker_credentials.py
+test -f .local/nexus-docker.env || python3 scripts/nexus/setup_docker_credentials.py
 set -a
 source .local/nexus-docker.env
 set +a
 python3 scripts/nexus/registry.py
 ```
 
-Review the plan, then run `python3 scripts/nexus/registry.py --apply` followed
-by `python3 scripts/nexus/registry.py --verify`. Configure certificate trust
-for the Docker CLI and daemon before logging in.
+Review and apply the plan. The TLS proxy can return HTTP 502 on port 5443 until
+this creates the internal Nexus Docker connector. Afterward, an unauthenticated
+request to `/v2/` should return HTTP 401 with a Bearer challenge.
+
+```bash
+python3 scripts/nexus/registry.py --apply
+python3 scripts/nexus/registry.py --verify
+curl --cacert "$NEXUS_TLS_DIR/ca.crt" -i https://localhost:5443/v2/
+```
+
+Configure certificate trust for the Docker CLI and daemon before logging in.
 See the [TLS setup](docs/NEXUS_DOCKER_CI_RUNBOOK.md#3-configure-dns-and-certificate-trust).
 
-With the Maven JARs built and the registry CA trusted, push and pull the six
-backend images. Use a new build number and manifest filename for each run.
+From the original checkout, build the six Maven JARs using your Buy02
+application environment, then push and pull the Docker images. Use a unique tag
+and manifest filename per run so that services can keep independent Maven versions.
 
 ```bash
 export NEXUS_DOCKER_REGISTRY=localhost:5443
 export NEXUS_CA_BUNDLE="$NEXUS_TLS_DIR/ca.crt"
-python3 scripts/nexus/images.py build --source-tag local-1
-release_tag=$(python3 scripts/nexus/images.py tag --build 1)
-python3 scripts/nexus/images.py publish --source-tag local-1 --tag "$release_tag" \
-  --manifest reports/nexus/local-1.json
-python3 scripts/nexus/images.py pull --manifest reports/nexus/local-1.json
+(
+  set -a
+  source jenkins-lab/jenkins-secrets/buy01-env
+  set +a
+  python3 scripts/nexus/manage.py build all
+)
+release_tag="audit-$(git rev-parse --short=12 HEAD)-$(date +%s)"
+manifest="reports/nexus/$release_tag.json"
+python3 scripts/nexus/images.py build --source-tag "$release_tag"
+python3 scripts/nexus/images.py publish --source-tag "$release_tag" --tag "$release_tag" \
+  --manifest "$manifest"
+python3 scripts/nexus/images.py pull --manifest "$manifest"
 ```
 
 The manifest records the Git commit and image digests. To retrieve a previous
@@ -587,8 +611,17 @@ Configure the registry hostname, certificates and credentials in Jenkins, then
 start it with the Nexus network enabled.
 See the [Jenkins setup](docs/NEXUS_DOCKER_CI_RUNBOOK.md#5-connect-jenkins-and-configure-credentials).
 
+If Jenkins uses the local rootless Docker socket and Nexus is published on
+port `5443` on that same host, you can use the host daemon's loopback registry
+without editing `/etc/hosts`. Leave the Maven endpoint on the Compose network.
+
+```bash
+(umask 077; printf '%s\n' localhost:5443 > jenkins-lab/jenkins-secrets/NEXUS_CI_REGISTRY)
+```
+
 ```bash
 NEXUS_CI_NETWORK=true bash scripts/run-jenkins-host.sh
+docker restart jenkins
 ```
 
 Check that a regular push to `main` triggers Jenkins. In the build log, verify

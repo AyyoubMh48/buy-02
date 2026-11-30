@@ -46,6 +46,15 @@ class NexusTests(unittest.TestCase):
         self.assertIn('403', str(result.exception))
         self.assertNotIn('private-value', str(result.exception))
 
+    @patch.dict(os.environ, {'NEXUS_URL': 'http://127.0.0.1:8081'}, clear=True)
+    def test_eula_http_error_explains_the_browser_setup_step(self):
+        client = Client(anonymous=True)
+        client.opener = Mock()
+        client.opener.open.side_effect = HTTPError(
+            'http://localhost', 403, 'Forbidden', {}, io.BytesIO(b'The EULA must be accepted.'))
+        with self.assertRaisesRegex(NexusError, 'accept the Sonatype EULA'):
+            client.open('GET', '/repository/maven-public/example.pom')
+
     def inventory_client(self, specs):
         client = Mock()
         inventory = [dict(name=s['config']['name'], format='maven2', type=s['type']) for s in specs]

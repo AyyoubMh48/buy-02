@@ -96,6 +96,8 @@ def main():
         parser.error('--apply and --verify are mutually exclusive')
     try:
         client = Client()
+        if args.apply or args.verify:
+            client.require_eula()
         changes = plan(client)
         for method, endpoint, _ in changes:
             print(method + ' ' + endpoint)  # Never log account payloads/passwords.

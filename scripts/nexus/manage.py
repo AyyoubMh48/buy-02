@@ -87,6 +87,8 @@ def user_plan(client):
 
 def provision(args):
     client = Client()
+    if args.apply:
+        client.require_eula()
     repositories = repository_plan(client, specs())
     existing_roles = {r['id']: r for r in client.json('GET', '/security/roles') if r.get('source', 'default') == 'default'}
     roles = []
@@ -123,6 +125,7 @@ def provision(args):
 
 def verify_config(args):
     client = Client()
+    client.require_eula()
     for path in ('/service/rest/v1/status', '/service/rest/v1/status/writable'):
         with client.open('GET', path):
             pass

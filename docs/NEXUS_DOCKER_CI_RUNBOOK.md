@@ -89,10 +89,18 @@ verified by login/push/pull, not by the configuration plan alone.
 
 ## 3. Configure DNS and certificate trust
 
-For CLI-only local testing use `localhost:5443`. For the containerized Jenkins
-setup use **`nexus.buy02.test:5443` consistently**. On the Docker daemon host,
-configure that hostname to resolve to `127.0.0.1` (for example, a reviewed local
-hosts-file entry). Jenkins resolves it through the Compose network alias.
+For CLI-only local testing use `localhost:5443`. The Jenkins host-socket profile
+can also use that endpoint when the same local rootless Docker daemon runs
+Nexus. Set `NEXUS_CI_REGISTRY` as shown in the
+[README](../README.md#5-verify-jenkins-publishing). Docker login, push and pull use
+the host daemon, while Jenkins still reaches Maven over the Compose network.
+The daemon treats loopback registries as insecure by default, so use the
+loopback endpoint only for the local lab and check the TLS endpoint with the
+local CA.
+
+For the named registry endpoint, configure `nexus.buy02.test` to resolve to
+`127.0.0.1` on the Docker daemon host. Jenkins resolves it through the Compose
+network alias.
 
 Both the Docker daemon and the Docker CLI process need to trust the local CA.
 On a conventional Linux daemon, install the public `ca.crt` as
@@ -200,7 +208,7 @@ paths if you chose different filenames.
 (
   set -eu
   umask 077
-  source /tmp/buy02-nexus-team.env
+  source "${NEXUS_MAVEN_ENV:-/tmp/buy02-nexus-team.env}"
   source .local/nexus-docker.env
   for account in NEXUS_READ NEXUS_PUBLISH NEXUS_DOCKER_READ NEXUS_DOCKER_PUBLISH; do
     for field in USERNAME PASSWORD; do

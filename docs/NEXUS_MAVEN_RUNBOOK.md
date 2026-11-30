@@ -251,10 +251,12 @@ Compose creates the named volume when absent. No Windows username, WSL path or
 pre-existing volume is required. The current migrated host already uses
 8081; do not run the fresh-host bootstrap there.
 
-Bootstrap a fresh container without printing its generated password:
+Bootstrap a fresh container without printing its initial password. Choose a
+new file when a credential file from another Nexus instance already exists:
 
 ```bash
-python3 scripts/nexus/setup_credentials.py --url http://127.0.0.1:8081 --file /tmp/buy02-nexus-team.env --bootstrap
+export NEXUS_MAVEN_ENV="$(mktemp -d /tmp/buy02-nexus.XXXXXX)/maven.env"
+python3 scripts/nexus/setup_credentials.py --url http://127.0.0.1:8081 --file "$NEXUS_MAVEN_ENV" --bootstrap
 ```
 
 The admin password prompt is your NEW chosen password for this fresh instance.
@@ -267,19 +269,18 @@ anonymous access. Existing installations must use normal setup without
 before normal setup; secret-encryption-key rotation is deferred.
 
 ```bash
-python3 scripts/nexus/setup_credentials.py --file /tmp/buy02-nexus-team.env --reuse --finish
+set -a
+source "$NEXUS_MAVEN_ENV"
+set +a
+python3 scripts/nexus/manage.py provision --apply
+python3 scripts/nexus/manage.py verify-access
 ```
 
-This privately prompts, creates the external 0600 file exclusively, authenticates,
-prints inventory counts/repository names, reconciles repository/account/role
-configuration, builds/tests/deploys all six current SNAPSHOT coordinates,
-downloads and compares JAR/POM SHA-256 values, checks cache/RBAC, retrieves all
-six versions and queries their component entries. It stops on the first failure;
-no later step is reported as passed. For new reader/publisher accounts, Enter at
-the password prompt generates a random password stored only in the private file.
-For existing accounts, supply their existing passwords; provisioning does not
-reset them. To resume, use the same command with `--reuse --finish`; publishing
-may produce another timestamped SNAPSHOT build.
+These commands provision and check repositories and permissions. Follow the
+[README publishing and version checks](../README.md#3-publish-retrieve-and-verify-maven-artifacts)
+to test artifact access and caching. The optional `--reuse --finish` helper
+requires every service version to end in `-SNAPSHOT`. Use the individual
+commands when the checkout contains stable versions.
 
 For future publishing on the migrated instance, override the old saved endpoint
 in memory. This command builds and republishes; it was NOT needed for cutover
