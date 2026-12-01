@@ -5,16 +5,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
+import secrets
 import subprocess
 import sys
 import time
 from urllib.parse import urlencode
-from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 from nexus_api import (Client, NexusError, artifact_directory, artifact_paths, base_url,
-                       repository_plan, required, role_specs, validate_version)
+                       repository_plan, required, validate_version)
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICES = ('discovery', 'gateway', 'user-service', 'product-service', 'media-service', 'order-service')
@@ -42,8 +41,8 @@ def maven(service, goals, nexus=True):
     if nexus:
         # Maven accepts HTTP URLs; enforce the same TLS policy as the REST client first.
         normalized_url = base_url(required('NEXUS_URL'))
-        required('NEXUS_READ_USERNAME')
-        required('NEXUS_READ_PASSWORD')
+        required('NEXUS_CI_USERNAME')
+        required('NEXUS_CI_PASSWORD')
         args += ['-s', str(SETTINGS)]
     if os.environ.get('NEXUS_MAVEN_CACHE'):
         args += ['-Dmaven.repo.local=' + str(Path(os.environ['NEXUS_MAVEN_CACHE']).resolve())]
@@ -60,29 +59,54 @@ def maven(service, goals, nexus=True):
                          'release immutability and Docker for Testcontainers. Do not skip tests to publish.')
 
 
-def user_plan(client):
-    plan = []
-    ids = [required(p + '_USERNAME') for p in ('NEXUS_READ', 'NEXUS_PUBLISH')]
-    if len(set(ids)) != 2 or any(user in ('admin', 'anonymous', required('NEXUS_ADMIN_USERNAME')) for user in ids):
-        raise NexusError('Reader, publisher and administrator must be separate accounts; do not reuse admin/anonymous.')
-    for prefix, role in [('NEXUS_READ', 'buy02-maven-reader'), ('NEXUS_PUBLISH', 'buy02-maven-publisher')]:
-        user = required(prefix + '_USERNAME')
-        if not re.fullmatch(r'[A-Za-z0-9_.-]+', user):
-            raise NexusError('Use an account name containing only letters, numbers, dot, dash or underscore.')
-        password = required(prefix + '_PASSWORD')
-        users = client.json('GET', '/security/users?' + urlencode({'userId': user, 'source': 'default'}))
-        matches = [u for u in users if u['userId'] == user and u.get('source', 'default') == 'default']
-        if matches:
-            if set(matches[0]['roles']) != {role} or matches[0].get('status') != 'active':
-                raise NexusError(f'Existing {user} has unexpected roles/status. Review it manually; account takeover is refused.')
-            print(f'KEEP account {user} (existing password is unchanged)')
-        else:
-            if len(password) < 16:
-                raise NexusError(f'Choose a password of at least 16 characters for {prefix}.')
-            plan.append(dict(userId=user, firstName='buy02', lastName=role,
-                             emailAddress=required(prefix + '_EMAIL'), password=password,
-                             status='active', roles=[role]))
-    return plan
+def provision_ci_account(client):
+    username = 'nexus-ci'
+    users = client.json('GET', '/security/users?userId=nexus-ci&source=default')
+    existing = next((user for user in users if user['userId'] == username), None)
+    if existing and (existing.get('source', 'default') != 'default' or
+                     existing.get('status') != 'active' or set(existing['roles']) != {username}):
+        raise NexusError('Existing nexus-ci must be active and use only the nexus-ci role. Review it in Nexus; its password was not changed.')
+    privileges = ['nx-repository-view-maven2-maven-public-' + action for action in ('browse', 'read')]
+    privileges += ['nx-repository-view-' + kind + '-' + repository + '-' + action
+                   for kind, repository in [('maven2', 'maven-releases'), ('maven2', 'maven-snapshots'),
+                                               ('docker', 'docker-hosted')]
+                   for action in ('browse', 'read', 'add', 'edit')]
+    role = dict(id=username, name='Nexus CI', description='Project Maven and Docker read/publish',
+                privileges=privileges, roles=[])
+    current = next((item for item in client.json('GET', '/security/roles')
+                    if item['id'] == username and item.get('source', 'default') == 'default'), None)
+    password_file = ROOT / 'jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD'
+    if password_file.is_symlink() or (password_file.exists() and not password_file.is_file()):
+        raise NexusError('NEXUS_CI_PASSWORD must be a regular private file, not a symlink.')
+    if password_file.exists():
+        if password_file.stat().st_mode & 0o077:
+            raise NexusError('Set mode 0600 on jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD.')
+        password = password_file.read_bytes().decode('utf-8').rstrip('\n')
+        if not password.strip():
+            raise NexusError('NEXUS_CI_PASSWORD file is empty. Supply the existing account password, or remove the empty file before creating a new account.')
+    else:
+        password = os.environ.get('NEXUS_CI_PASSWORD', '')
+    if not existing and not password:
+        password = secrets.token_urlsafe(32)
+    if password:
+        if not password.strip() or any(char in password for char in '\r\n\0') or (not existing and len(password) < 16):
+            raise NexusError('Use a single-line Nexus CI password of at least 16 characters for a new account.')
+        if not password_file.exists():
+            password_file.parent.mkdir(parents=True, exist_ok=True)
+            descriptor = os.open(password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'w') as stream:
+                stream.write(password)
+    if current is None or set(current['privileges']) != set(privileges) or current['roles']:
+        client.json('POST' if current is None else 'PUT',
+                    '/security/roles' + ('' if current is None else '/' + username), role)
+    if existing:
+        print('Reusing nexus-ci; its password is unchanged.')
+    else:
+        client.json('POST', '/security/users', dict(userId=username, firstName='Nexus', lastName='CI',
+                    emailAddress='nexus-ci@example.invalid', password=password, status='active', roles=[username]))
+        print('Created nexus-ci. Its password is stored privately for Jenkins; no password is printed.')
+    if not password:
+        print('For Jenkins, supply the existing nexus-ci password through its private secret file or the nexus-ci username/password credential.')
 
 
 def provision(args):
@@ -90,36 +114,18 @@ def provision(args):
     if args.apply:
         client.require_eula()
     repositories = repository_plan(client, specs())
-    existing_roles = {r['id']: r for r in client.json('GET', '/security/roles') if r.get('source', 'default') == 'default'}
-    roles = []
-    for desired in role_specs():
-        actual = existing_roles.get(desired['id'])
-        if actual is None or (set(actual['privileges']) != set(desired['privileges'])
-                              or set(actual['roles']) != set(desired['roles'])):
-            roles.append(('POST' if actual is None else 'PUT', desired))
-    users = user_plan(client)  # Validate all account collisions before the first write.
-    anonymous = client.json('GET', '/security/anonymous')
     for method, endpoint, payload, name in repositories:
         print(f'{method} repository {name}')
-    for method, payload in roles:
-        print(f'{method} role {payload["id"]}')
-    for payload in users:
-        print(f'POST account {payload["userId"]}')
-    if anonymous['enabled']:
-        print('PUT anonymous access: disabled (global setting; container clients must also authenticate)')
     if not args.apply:
+        print('Setup also configures docker-hosted and the single nexus-ci service account.')
         print('PLAN ONLY. Use provision --apply to perform these changes.')
         return
     for method, endpoint, payload, name in repositories:
         client.json(method, endpoint, payload)
-    for method, payload in roles:
-        endpoint = '/security/roles' + ('/' + payload['id'] if method == 'PUT' else '')
+    import registry
+    for method, endpoint, payload in registry.plan(client):
         client.json(method, endpoint, payload)
-    for payload in users:
-        client.json('POST', '/security/users', payload)
-    if anonymous['enabled']:
-        anonymous['enabled'] = False
-        client.json('PUT', '/security/anonymous', anonymous)
+    provision_ci_account(client)
     verify_config(args)
 
 
@@ -132,18 +138,9 @@ def verify_config(args):
     changes = repository_plan(client, specs())
     if changes:
         raise NexusError('Repository configuration differs: ' + ', '.join(p[3] for p in changes))
-    for role in role_specs():
-        actual = client.json('GET', '/security/roles/' + role['id'])
-        if set(actual['privileges']) != set(role['privileges']) or set(actual['roles']) != set(role['roles']):
-            raise NexusError('Role privileges differ: ' + role['id'])
-    if client.json('GET', '/security/anonymous')['enabled']:
-        raise NexusError('Anonymous access is still enabled.')
-    # This also rejects users with extra roles and never changes an existing password.
-    if user_plan(client):
-        raise NexusError('One or more required service accounts do not exist.')
     for spec in specs():
         print('VERIFIED ' + client.url + '/repository/' + spec['config']['name'] + '/')
-    print('VERIFIED readiness, repository policies, roles, accounts and anonymous access configuration.')
+    print('VERIFIED readiness and repository configuration.')
 
 
 def file_digest(path):
@@ -155,8 +152,8 @@ def file_digest(path):
 
 
 def verify_artifact(args):
-    publisher = Client('NEXUS_PUBLISH')
-    reader = Client('NEXUS_READ')
+    publisher = Client('NEXUS_CI')
+    reader = Client('NEXUS_CI')
     group, artifact, current = coordinates(args.service)
     version = args.version or current
     repository = 'maven-snapshots' if version.endswith('-SNAPSHOT') else 'maven-releases'
@@ -183,10 +180,10 @@ def build(args):
 
 
 def publish(args):
-    publisher = Client('NEXUS_PUBLISH')
-    Client('NEXUS_READ')  # Fail early if resolution credentials are missing.
+    publisher = Client('NEXUS_CI')
+    Client('NEXUS_CI')  # Fail early if resolution credentials are missing.
     # Repository policy is established by provision/verify-config. Builds need
-    # only reader/publisher accounts; never require an administrator in CI.
+    # only nexus-ci; never require an administrator in CI.
     for service in selected(args.service):
         group, artifact, version = coordinates(service)
         validate_version(version)
@@ -233,7 +230,7 @@ def cached_asset(admin, group, artifact, version, path):
 
 
 def cache(args):
-    admin, reader = Client(), Client('NEXUS_READ')
+    admin, reader = Client(), Client('NEXUS_CI')
     # Fixed, small public release; no project or global Maven cache is modified.
     group, artifact, version = 'org.apache.commons', 'commons-lang3', '3.17.0'
     path = artifact_directory(group, artifact, version) + f'/{artifact}-{version}.jar'
@@ -261,32 +258,6 @@ def cache(args):
     print('VERIFIED repeated group downloads and stored maven-central asset: sha256=' + first)
     print('No local Maven cache was used. Inspect request.log for the two GET requests; '
           'this check alone does not prove upstream was offline.')
-
-
-def verify_access(args):
-    reader, publisher, anonymous = Client('NEXUS_READ'), Client('NEXUS_PUBLISH'), Client(anonymous=True)
-    path = '/repository/maven-public/org/apache/commons/commons-lang3/3.17.0/commons-lang3-3.17.0.pom'
-    for client, label in ((reader, 'reader'), (publisher, 'publisher')):
-        with client.open('GET', path):
-            pass
-        print('VERIFIED ' + label + ' can resolve through maven-public')
-    with anonymous.open('GET', path, allowed=(401, 403)):
-        pass
-    print('VERIFIED anonymous artifact download is denied')
-    # A fresh coordinate avoids overwriting an earlier probe if the reader is
-    # misconfigured. Never issue DELETE: configuration verification checks the
-    # absence of delete privileges without risking stored artifacts.
-    artifact = 'nexus-access-probe-' + uuid4().hex
-    probe = f'/repository/maven-snapshots/com/buy01/{artifact}/0.0.0-SNAPSHOT/{artifact}-0.0.0-SNAPSHOT.pom'
-    payload = (f'<project><modelVersion>4.0.0</modelVersion><groupId>com.buy01</groupId>'
-               f'<artifactId>{artifact}</artifactId><version>0.0.0-SNAPSHOT</version></project>').encode()
-    with reader.open('PUT', probe, payload, 'application/xml', allowed=(401, 403)):
-        pass
-    with publisher.open('GET', '/service/rest/v1/security/users', allowed=(401, 403)):
-        pass
-    print('VERIFIED reader cannot publish; publisher cannot administer users.')
-    print('Delete privileges are checked by verify-config; no DELETE request was sent.')
-    print('Positive hosted upload permission is verified only by successful publish commands.')
 
 
 def audit(args):
@@ -327,7 +298,7 @@ def main():
     p.add_argument('--java11', action='store_true', help='Fail if the existing app is incompatible with Java 11')
     p.set_defaults(run=audit)
     for name, action in [('provision', provision), ('verify-config', verify_config),
-                         ('cache', cache), ('verify-access', verify_access)]:
+                         ('cache', cache)]:
         p = commands.add_parser(name)
         if name == 'provision':
             p.add_argument('--apply', action='store_true', help='Apply the displayed configuration to the selected Nexus')

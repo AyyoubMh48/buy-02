@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Provision a Docker hosted repository without changing Maven accounts or roles."""
+"""Provision a Docker hosted repository and its authentication realm."""
 import argparse
-import re
 import sys
 
-from nexus_api import Client, NexusError, differences, merge, required
+from nexus_api import Client, NexusError, differences, merge
 
 REPOSITORY = 'docker-hosted'
 DESIRED = {
@@ -13,16 +12,6 @@ DESIRED = {
                 'writePolicy': 'ALLOW_ONCE'},
     'docker': {'v1Enabled': False, 'forceBasicAuth': False, 'httpPort': 8082},
 }
-
-
-def roles():
-    read = ['nx-repository-view-docker-docker-hosted-' + action for action in ('browse', 'read')]
-    return [dict(id='buy02-docker-reader', name='Buy02 Docker reader',
-                 description='Pull application images', privileges=read, roles=[]),
-            dict(id='buy02-docker-publisher', name='Buy02 Docker publisher',
-                 description='Publish immutable images; no delete or administration',
-                 privileges=['nx-repository-view-docker-docker-hosted-' + action
-                             for action in ('browse', 'read', 'add', 'edit')], roles=[])]
 
 
 def plan(client):
@@ -53,37 +42,6 @@ def plan(client):
     active = client.json('GET', '/security/realms/active')
     if 'DockerToken' not in active:
         changes.append(('PUT', '/security/realms/active', active + ['DockerToken']))
-    current_roles = {role['id']: role for role in client.json('GET', '/security/roles')
-                     if role.get('source', 'default') == 'default'}
-    for desired in roles():
-        current = current_roles.get(desired['id'])
-        if current is None:
-            changes.append(('POST', '/security/roles', desired))
-        elif (set(current['privileges']) != set(desired['privileges'])
-              or set(current['roles']) != set(desired['roles'])):
-            raise NexusError('Existing Docker role differs; review it before provisioning.')
-    users = set()
-    for prefix, role in [('NEXUS_DOCKER_READ', 'buy02-docker-reader'),
-                         ('NEXUS_DOCKER_PUBLISH', 'buy02-docker-publisher')]:
-        user, password = required(prefix + '_USERNAME'), required(prefix + '_PASSWORD')
-        if (not re.fullmatch(r'[A-Za-z0-9_.-]+', user) or user in users
-                or user in ('admin', 'anonymous', required('NEXUS_ADMIN_USERNAME'))):
-            raise NexusError('Use separate, valid Docker reader/publisher account names.')
-        users.add(user)
-        matches = [u for u in client.json('GET', '/security/users?userId=' + user + '&source=default')
-                   if u['userId'] == user and u.get('source', 'default') == 'default']
-        if matches:
-            if set(matches[0]['roles']) != {role} or matches[0]['status'] != 'active':
-                raise NexusError('Existing Docker account has unexpected roles/status; takeover refused.')
-        else:
-            if len(password) < 16 or any(c in password for c in '\r\n'):
-                raise NexusError('Choose Docker service passwords of at least 16 characters without newlines.')
-            changes.append(('POST', '/security/users', dict(
-                userId=user, firstName='Buy02', lastName='Docker', emailAddress=required(prefix + '_EMAIL'),
-                password=password, status='active', roles=[role])))
-    anonymous = client.json('GET', '/security/anonymous')
-    if anonymous['enabled']:
-        raise NexusError('Complete Anas\'s Maven provisioning first: anonymous access must be disabled.')
     return changes
 
 
@@ -104,7 +62,7 @@ def main():
         if args.verify:
             if changes:
                 raise NexusError('Docker configuration is incomplete or differs from the expected configuration.')
-            print('VERIFIED Docker repository, immutable policy, realm and least-privilege accounts.')
+            print('VERIFIED Docker repository, immutable policy and authentication realm.')
         elif args.apply:
             for method, endpoint, payload in changes:
                 client.json(method, endpoint, payload)

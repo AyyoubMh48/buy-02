@@ -1,7 +1,7 @@
 # Ayoub — Docker registry and CI publishing
 
 The implementation adds a Docker hosted repository, TLS reverse proxy,
-least-privilege Docker accounts, image publishing/retrieval scripts and Jenkins
+authenticated image publishing/retrieval scripts and Jenkins
 publishing stages. It reuses Anas's Nexus deployment and Maven tooling. Java,
 Spring Boot, service POMs and application Dockerfiles are unchanged.
 
@@ -52,68 +52,31 @@ overlay adds loopback-only TLS management on 8443 and Docker registry on 5443.
 Connector 8082 is internal and is never published to the host. Never use
 `down -v` or restore over a live volume.
 
-## 2. Create Docker accounts and provision the repository
+## 2. Provision the Docker repository
 
-For automatic setup of both Maven and Docker accounts, use the current Nexus
-administrator password from a private mode-0600 file:
+Run `manage.py provision --apply` with private administrator credentials to
+configure the repositories and the single `nexus-ci` account. Maven and Docker
+use this same account. Its password is kept in the ignored mode-0600
+`jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD` file. Administrator credentials
+are used only for setup, outside CI.
 
-```bash
-python3 scripts/nexus/setup_docker_credentials.py --auto \
-  --admin-password-file /path/to/nexus-admin-password
-```
-
-This command authenticates against the local Nexus at `http://127.0.0.1:8081`,
-checks EULA acceptance, generates strong service passwords, provisions the
-Maven/Docker repositories and permissions, and writes the Jenkins Nexus bindings.
-Use `--url` for another endpoint; remote endpoints require HTTPS. A SonarQube
-bootstrap token is not a Nexus administrator password.
-
-Private service files are saved as `.local/nexus-maven.env` and
-`.local/nexus-docker.env` with mode 0600. Reruns reuse these files. If a default
-username already exists and no saved credential file is available, setup chooses
-a new name instead of resetting that account. The administrator password is
-never copied into the service files or Jenkins bindings. After active builds
-finish, restart Jenkins to load the bindings. Existing local CA and Java
-truststore configuration must already be in place as described above.
-
-The interactive Docker-only setup remains available. Stop on setup errors so
-the shell does not try to source a file that was never created:
-
-Load your own Maven administrator environment privately, as documented in the
-Maven runbook. Administrator credentials are needed only for provisioning.
-Create a separate private file for the Docker reader and publisher:
+With your private `NEXUS_URL`, `NEXUS_ADMIN_USERNAME` and
+`NEXUS_ADMIN_PASSWORD` environment already loaded, review and apply the repository
+plan. For HTTPS, set `NEXUS_CA_BUNDLE` to the trusted CA file:
 
 ```bash
-(
-set -e
-python3 scripts/nexus/setup_docker_credentials.py
-set -a
-source /tmp/buy02-nexus-team.env
-source .local/nexus-docker.env
-set +a
 export NEXUS_URL=https://localhost:8443
 export NEXUS_CA_BUNDLE="$NEXUS_TLS_DIR/ca.crt"
 python3 scripts/nexus/registry.py
-# Review the plan before applying it to your instance:
 python3 scripts/nexus/registry.py --apply
 python3 scripts/nexus/registry.py --verify
 unset NEXUS_ADMIN_USERNAME NEXUS_ADMIN_PASSWORD
-)
 ```
 
-Supply existing passwords for existing accounts; Enter generates passwords only
-for new accounts. The file is created exclusively with mode 0600 and is never
-printed. Docker provisioning preserves Maven roles/accounts and unrelated
-authentication realms. It adds `DockerToken`, a `docker-hosted` repository with
-immutable tags (`ALLOW_ONCE`) and these dedicated roles:
-
-| Account | Permissions on docker-hosted |
-| --- | --- |
-| Docker reader | Browse/read |
-| Docker publisher | Browse/read/add/edit; no delete or administration |
-
-Configuration collisions stop the plan before writes. Live authentication is
-verified by login/push/pull, not by the configuration plan alone.
+The script configures `docker-hosted`, its immutable tag policy (`ALLOW_ONCE`)
+and the `DockerToken` authentication realm. Other realms are preserved. It does
+not create accounts, change their permissions or alter anonymous-access settings.
+Authentication remains required for normal publishing and downloading.
 
 ## 3. Configure DNS and certificate trust
 
@@ -187,16 +150,15 @@ its own.
 Images are named `REGISTRY/buy02/SERVICE:VERSION-gCOMMIT-bBUILD`, for example
 `nexus.buy02.test:5443/buy02/product-service:0.0.1-SNAPSHOT-g0123456789ab-b1`.
 Use a new build number/tag for every publishing attempt. Do not overwrite tags.
-The publisher uses a temporary Docker credential directory and password stdin.
-After pushing, a separate reader login pulls each image by the returned SHA-256
+`nexus-ci` uses a temporary Docker credential directory and password stdin.
+After pushing, the same `nexus-ci` account pulls each image by the returned SHA-256
 manifest digest and checks its image ID against the original local build. Backend
 images also run `java -version` without network access; this is a runtime smoke
 check, not a substitute for application health tests.
 
-The script verifies reader upload denial using a fresh probe tag, then removes
-only that local probe tag. It does not delete remote artifacts. Release manifests
+Release manifests
 record Git commit, Maven coordinates, image IDs and digests, without credentials.
-They are ignored by Git and archived by Jenkins. If reader verification fails
+They are ignored by Git and archived by Jenkins. If read-back verification fails
 after successful uploads, retain the manifest and retry `pull`; do not republish
 the same immutable tags. Publishing across services is not atomic: earlier
 uploads may remain if a later upload fails. Inspect logs and choose a new release
@@ -227,31 +189,25 @@ running container.
 
 ## 5. Connect Jenkins and configure credentials
 
-JCasC creates the Nexus credentials from the machine's local files. Run the
-Maven and Docker credential setup and provisioning steps first. From the repo
-root, load the two private environment files created during setup. Adjust the
-paths if you chose different filenames.
+JCasC creates the single username/password binding `nexus-ci` from the private
+`NEXUS_CI_PASSWORD` file at Jenkins startup; its username is fixed to `nexus-ci`.
+Run the setup command in the [Maven runbook](NEXUS_MAVEN_RUNBOOK.md#credentials-and-authentication)
+first. An existing account's password is never reset. That section also documents
+the one-time protected Jenkins UI setup when its existing password is not stored
+locally. Endpoint, CA and Java truststore credentials remain separate from the
+service-account password.
+
+Copy the public trust material generated in step 1 into the Jenkins secrets
+mount before rebuilding Jenkins. Private CA/server keys stay in the TLS
+directory and are never copied into Jenkins:
 
 ```bash
-(
-  set -eu
-  umask 077
-  source "${NEXUS_MAVEN_ENV:-/tmp/buy02-nexus-team.env}"
-  source .local/nexus-docker.env
-  for account in NEXUS_READ NEXUS_PUBLISH NEXUS_DOCKER_READ NEXUS_DOCKER_PUBLISH; do
-    for field in USERNAME PASSWORD; do
-      key="${account}_${field}"
-      test -n "${!key}" || exit 1
-      printf '%s' "${!key}" > "jenkins-lab/jenkins-secrets/$key"
-      chmod 600 "jenkins-lab/jenkins-secrets/$key"
-    done
-  done
-  install -m 0600 .local/nexus-tls/ca.crt jenkins-lab/jenkins-secrets/nexus-ca.crt
-  install -m 0600 .local/nexus-tls/java-cacerts jenkins-lab/jenkins-secrets/nexus-java-cacerts
-)
+install -m 0600 "${NEXUS_TLS_DIR:?Set the certificate directory}/ca.crt" \
+  jenkins-lab/jenkins-secrets/nexus-ca.crt
+install -m 0600 "$NEXUS_TLS_DIR/java-cacerts" \
+  jenkins-lab/jenkins-secrets/nexus-java-cacerts
 ```
 
-Run the Bash block in Bash if your interactive shell uses a different syntax.
 The default CI endpoints are listed below. To override them, write one value
 per file in `jenkins-lab/jenkins-secrets/NEXUS_CI_URL` and
 `jenkins-lab/jenkins-secrets/NEXUS_CI_REGISTRY`.
@@ -276,11 +232,8 @@ JCasC registers these IDs:
 | ID | Kind | Value |
 | --- | --- | --- |
 | `nexus-url` | Secret text | `https://nexus.buy02.test:8443` |
-| `nexus-maven-reader` | Username/password | Maven reader |
-| `nexus-maven-publisher` | Username/password | Maven publisher |
+| `nexus-ci` | Username/password | Shared Maven and Docker CI account |
 | `nexus-docker-registry` | Secret text | `nexus.buy02.test:5443` |
-| `nexus-docker-reader` | Username/password | Dedicated Docker reader |
-| `nexus-docker-publisher` | Username/password | Dedicated Docker publisher |
 | `nexus-ca` | Secret file | Public `.local/nexus-tls/ca.crt` |
 | `nexus-java-truststore` | Secret file | `.local/nexus-tls/java-cacerts` |
 
@@ -304,16 +257,14 @@ pipeline. All existing tests and Sonar gates precede publishing. On main, exclud
 PR and scheduled runs, Jenkins:
 
 1. Publishes the six JARs from Package Backend with their original POMs using
-   Maven `deploy-file`. It verifies hosted and reader downloads against the
-   local SHA-256 hashes before proceeding.
+   Maven `deploy-file`.
 2. Builds all seven images (six backend services plus the frontend).
-3. Pushes images, pulls and verifies them as the reader, and archives a release manifest.
-4. Deploys the verified local tags with Compose. After all services are healthy
-   and the seven running application image IDs match the manifest, Jenkins
-   saves the manifest and records the release as successful.
+3. Pushes images, pulls and verifies them using `nexus-ci`, and archives a release manifest.
+4. Deploys the pulled images with Compose. After Compose reports healthy
+   services, Jenkins saves the manifest and records the release as successful.
 
-Build/test/gate/publishing failures stop subsequent stages. Publisher credentials
-are bound only during their respective stages. A tag/digest mismatch prevents
+Build/test/gate/publishing failures stop subsequent stages. `nexus-ci` credentials
+are bound through Jenkins Credentials Store. A tag/digest mismatch prevents
 deployment. Staging uses the existing Compose configuration. The verified digest
 pull is retagged locally with the Jenkins build number. Jenkins checks for exactly
 one expected packaged JAR in each backend build context before Docker builds.
@@ -325,7 +276,7 @@ separate installation, also check:
 - Provisioning twice produces no further configuration changes.
 - All six JARs and six backend images are published; the frontend also publishes
   in Jenkins so a complete staging release can be retrieved.
-- Reader pulls succeed and reader uploads are denied.
+- Authenticated `nexus-ci` pulls succeed.
 - A deliberate failing test on a temporary branch prevents publishing.
 - An approved main push triggers a successful complete pipeline and healthy app.
 - Two different releases have distinct manifests; retrieving the earlier manifest
@@ -339,11 +290,11 @@ Jenkins stores these manifests on its persistent volume with mode 0600 and
 updates the adjacent `last-successful-release` file atomically after health
 and image identity checks. Build artifacts also retain the publishing evidence.
 
-If Compose deployment fails, or any service fails health or image identity
-checks, Jenkins reads the last successful release number and its durable
-manifest. It uses the Nexus reader credential to pull all seven previous images
-by digest, verifies the image IDs, restores the local tags, and runs Compose on
-the same project. It checks health and running application image IDs again.
+If Compose deployment fails or any service fails its health check, Jenkins
+reads the last successful release number and its durable
+manifest. It uses the `nexus-ci` credential to pull all seven previous images
+by digest, restores the local tags, and runs Compose on the same project with
+health checks enabled.
 The failed build remains failed even after recovery. A missing manifest,
 unavailable digest, or verification error stops recovery and appears in the
 build log. Recovery uses the current Compose configuration and does not restore
@@ -351,7 +302,7 @@ historical database contents or configuration.
 
 For manual recovery, use the durable manifest or download the original
 `reports/nexus/release-BUILD.json` from Jenkins artifacts. For example, from the
-repository root with the existing Docker reader credentials and TLS configured:
+repository root with the existing `nexus-ci` credentials and TLS configured:
 
 ```bash
 python3 scripts/nexus/images.py pull --release 12 --manifest reports/nexus/release-12.json
@@ -371,7 +322,7 @@ Keep the original image identities and digest references.
 | DNS/connectivity | Check daemon context, local hosts entry, Jenkins network and loopback ports |
 | Unknown CA | Install the public CA for both CLI and daemon; check Java truststore and Python bundle separately |
 | HTTP token URL | Check proxy forwarded host/protocol; never send registry credentials over remote HTTP |
-| 401/403 | Check correct Docker versus Maven account, DockerToken realm and repository permissions |
+| 401/403 | Check the nexus-ci password, DockerToken realm and repository permissions |
 | Immutable tag conflict | Use a new build/tag; preserve the original release |
 | Missing JAR/dist | Finish Maven/frontend build before Docker build |
 | Missing Jenkins credential | Add the exact credential IDs above; never substitute administrator credentials |

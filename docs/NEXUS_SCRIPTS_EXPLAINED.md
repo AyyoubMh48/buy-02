@@ -11,10 +11,9 @@ remaining project files and the task each one serves.
 | `nexus/maven/settings.xml` | Maven mirror and authenticated deployment IDs |
 | `nexus/repositories.json` | Desired hosted, proxy and group repository definitions |
 | `nexus/.gitignore` | Excludes local env, secret, data and download files |
-| `scripts/nexus/manage.py` | Audit, provisioning, manual builds and publishing, cache, retrieval and RBAC checks |
-| `scripts/nexus/nexus_api.py` | Authenticated REST client used by the scripts and Jenkins Maven verification |
+| `scripts/nexus/manage.py` | Local XML checks, repository setup, builds, publishing, cache and retrieval |
+| `scripts/nexus/nexus_api.py` | Authenticated REST client used by repository and publishing scripts |
 | `scripts/nexus/test_nexus.py` | Unit tests for Maven repository tooling |
-| `scripts/nexus/setup_credentials.py` | Private interactive setup and the `--finish` workflow |
 
 ## Compose operations
 
@@ -44,23 +43,20 @@ Central proxy and the public read group. `settings.xml` mirrors all dependency
 and plugin retrieval through `maven-public`; Maven gets credentials from
 environment variables, not from committed settings.
 
-`setup_credentials.py` privately prompts for admin, reader and publisher
-credentials, then creates `/tmp/nexus-migration-credentials.env` with mode
-0600. It does not overwrite an existing file. Keep it outside Git. Reader gets
-read access through the group; publisher gets read/add/edit on hosted
-repositories and no delete/admin privileges. Admin credentials are only for
-configuration. Current live repository and RBAC verification passed; see the completion report.
+Run the existing repository setup to create `nexus-ci` if missing, with minimal
+Maven/Docker read and publish permissions. Jenkins uses only its `nexus-ci`
+username/password credential. Administrator credentials are for repository
+configuration only and are excluded from build subprocesses.
 
 ## Existing tooling
 
 Run `python3 scripts/nexus/manage.py audit` for local XML/coordinate checks.
 `provision` prints a plan; `provision --apply` reconciles the plan. `verify-config`
 checks server state. `build all` builds and tests six services through Nexus.
-Manual `publish all` builds, tests, deploys, and verifies their artifacts. The
-credential setup command's `--finish` workflow also calls it.
+Manual `publish all` builds, tests, deploys, and verifies their artifacts.
 `resolve SERVICE` retrieves a selected version; `cache` verifies a Maven Central
-artifact through the proxy/group; `verify-access` checks allowed and denied
-operations. Review the runbook before applying configuration or publishing.
+artifact through the proxy/group. Review the runbook before applying repository
+configuration or publishing.
 
 Run the tooling test suite with
 `python3 -m unittest discover -s scripts/nexus -p 'test_*.py' -v`.

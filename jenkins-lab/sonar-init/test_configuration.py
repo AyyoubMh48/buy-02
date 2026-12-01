@@ -20,9 +20,7 @@ class ConfigurationTests(unittest.TestCase):
                          'gateway-keystore.p12', 'gateway-keystore.crt', 'gateway-keystore.key',
                          'nexus-java-cacerts', 'nexus-ca.crt'):
                 (secrets / name).write_text('fixture')
-            for account in ('NEXUS_READ', 'NEXUS_PUBLISH', 'NEXUS_DOCKER_READ', 'NEXUS_DOCKER_PUBLISH'):
-                for field in ('USERNAME', 'PASSWORD'):
-                    (secrets / f'{account}_{field}').write_text('fixture')
+            (secrets / 'NEXUS_CI_PASSWORD').write_text('fixture')
             for component, service in bootstrap.COMPONENTS.items():
                 (secrets / f'sonar-{component}-token').write_text('fixture-' + component)
                 (secrets / f'sonar-{component}-project-key').write_text('buy01-' + service)
@@ -139,11 +137,10 @@ class ConfigurationTests(unittest.TestCase):
                 else:
                     self.assertNotIn('${SONAR_', selected)
 
-    def test_incomplete_nexus_accounts_omit_account_and_endpoint_bindings(self):
-        _, selected = self.run_entrypoint('NEXUS_READ_PASSWORD')
-        self.assertNotIn('nexus-maven-reader', selected)
-        self.assertNotIn('nexus-docker-publisher', selected)
-        self.assertNotIn('nexus-url', selected)
+    def test_missing_nexus_password_omits_only_account_binding(self):
+        _, selected = self.run_entrypoint('NEXUS_CI_PASSWORD')
+        self.assertNotIn('nexus-ci', selected)
+        self.assertIn('nexus-url', selected)
         self.assertIn('nexus-java-truststore', selected)
         self.assertIn('sonar-order-token', selected)
 

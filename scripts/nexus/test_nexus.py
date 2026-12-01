@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 
 import manage
 from nexus_api import (Client, NexusError, NoRedirect, artifact_paths, base_url,
-                       repository_plan, role_specs, validate_version)
+                       repository_plan, validate_version)
 
 
 class Response(io.BytesIO):
@@ -42,7 +42,7 @@ class NexusTests(unittest.TestCase):
         client.opener = Mock()
         client.opener.open.side_effect = HTTPError('http://localhost', 403, 'private-value', {}, io.BytesIO(b'private-value'))
         with self.assertRaises(NexusError) as result:
-            client.json('GET', '/security/roles')
+            client.json('GET', '/repositories')
         self.assertIn('403', str(result.exception))
         self.assertNotIn('private-value', str(result.exception))
 
@@ -108,45 +108,6 @@ class NexusTests(unittest.TestCase):
         current[3]['config']['group']['memberNames'].append('team-releases')
         self.assertEqual(repository_plan(self.inventory_client(current), manage.specs()), [])
 
-    def test_roles_have_no_admin_delete_or_wildcards(self):
-        reader, publisher = role_specs()
-        self.assertEqual(reader['roles'], [])
-        self.assertEqual(publisher['roles'], [reader['id']])
-        for role in (reader, publisher):
-            for privilege in role['privileges']:
-                self.assertNotIn('*', privilege)
-                self.assertNotIn('admin', privilege)
-                self.assertFalse(privilege.endswith('-delete'))
-        self.assertEqual(len(reader['privileges']), 2)
-        self.assertEqual(len(publisher['privileges']), 8)
-
-    @patch.dict(os.environ, {'NEXUS_ADMIN_USERNAME': 'admin', 'NEXUS_READ_USERNAME': 'same-user',
-                            'NEXUS_PUBLISH_USERNAME': 'same-user'}, clear=True)
-    def test_reusing_reader_as_publisher_is_refused(self):
-        with self.assertRaisesRegex(NexusError, 'separate accounts'):
-            manage.user_plan(Mock())
-
-    @patch.dict(os.environ, {'NEXUS_ADMIN_USERNAME': 'admin', 'NEXUS_READ_USERNAME': 'reader',
-                            'NEXUS_PUBLISH_USERNAME': 'publisher',
-                            'NEXUS_READ_PASSWORD': 'example-test-password-only'}, clear=True)
-    def test_existing_administrator_role_on_reader_is_refused(self):
-        client = Mock()
-        client.json.return_value = [dict(userId='reader', source='default', status='active',
-                                        roles=['buy02-maven-reader', 'nx-admin'])]
-        with self.assertRaisesRegex(NexusError, 'account takeover is refused'):
-            manage.user_plan(client)
-
-    @patch.dict(os.environ, {'NEXUS_ADMIN_USERNAME': 'admin', 'NEXUS_READ_USERNAME': 'reader',
-                            'NEXUS_PUBLISH_USERNAME': 'publisher',
-                            'NEXUS_READ_PASSWORD': 'example-reader-password',
-                            'NEXUS_PUBLISH_PASSWORD': 'example-publisher-password'}, clear=True)
-    def test_existing_account_passwords_are_never_reset(self):
-        client = Mock()
-        client.json.side_effect = [[dict(userId='reader', source='default', status='active', roles=['buy02-maven-reader'])],
-                                   [dict(userId='publisher', source='default', status='active', roles=['buy02-maven-publisher'])]]
-        with patch('sys.stdout', new_callable=io.StringIO):
-            self.assertEqual(manage.user_plan(client), [])
-        self.assertTrue(all(call.args[0] == 'GET' for call in client.json.call_args_list))
 
     def test_release_paths(self):
         paths = artifact_paths(None, 'maven-releases', 'com.buy-01', 'media', '1.0.1')
@@ -190,7 +151,7 @@ class NexusTests(unittest.TestCase):
             verify.assert_not_called()
 
     @patch.dict(os.environ, {'NEXUS_URL': 'http://127.0.0.1:8081/',
-                            'NEXUS_READ_USERNAME': 'reader', 'NEXUS_READ_PASSWORD': 'example-test-password',
+                            'NEXUS_CI_USERNAME': 'nexus-ci', 'NEXUS_CI_PASSWORD': 'example-test-password',
                             'NEXUS_ADMIN_USERNAME': 'admin', 'NEXUS_ADMIN_PASSWORD': 'example-admin-secret',
                             'MAVEN_BIN': '/usr/bin/mvn'}, clear=True)
     def test_build_subprocess_cannot_inherit_admin_credentials(self):
@@ -216,23 +177,6 @@ class NexusTests(unittest.TestCase):
         with patch('manage.Client', side_effect=[publisher, reader]), self.assertRaisesRegex(NexusError, 'checksums differ'):
             manage.verify_artifact(argparse.Namespace(service='gateway', version='1.0.0', local=False))
 
-    def test_access_checks_never_delete_or_reuse_a_probe_coordinate(self):
-        reader, publisher, anonymous = Mock(), Mock(), Mock()
-        for client in (reader, publisher, anonymous):
-            client.open.side_effect = lambda *args, **kwargs: Response()
-        with patch('manage.Client', side_effect=[reader, publisher, anonymous] * 2), patch('sys.stdout', new_callable=io.StringIO):
-            manage.verify_access(argparse.Namespace())
-            manage.verify_access(argparse.Namespace())
-        calls = reader.open.call_args_list + publisher.open.call_args_list + anonymous.open.call_args_list
-        self.assertFalse(any(call.args[0] == 'DELETE' for call in calls))
-        probes = [call for call in reader.open.call_args_list if call.args[0] == 'PUT']
-        self.assertEqual(len(probes), 2)
-        self.assertNotEqual(probes[0].args[1], probes[1].args[1])
-        for call in probes:
-            self.assertEqual(call.kwargs['allowed'], (401, 403))
-            artifact = manage.ET.fromstring(call.args[2]).findtext('artifactId')
-            self.assertIn('/' + artifact + '/', call.args[1])
-            self.assertIn('/maven-snapshots/', call.args[1])
 
     def test_local_xml_audit(self):
         with patch('sys.stdout', new_callable=io.StringIO):

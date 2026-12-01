@@ -170,19 +170,6 @@ def repository_plan(client, specs):
     return plan
 
 
-def role_specs():
-    # Reading the group exposes its member content without granting direct proxy access.
-    read = ['nx-repository-view-maven2-maven-public-' + a for a in ('browse', 'read')]
-    publish = ['nx-repository-view-maven2-' + repo + '-' + action
-               for repo in ('maven-releases', 'maven-snapshots')
-               for action in ('browse', 'read', 'add', 'edit')]
-    return [dict(id='buy02-maven-reader', name='buy02 Maven reader',
-                 description='Authenticated Maven group resolution', privileges=read, roles=[]),
-            dict(id='buy02-maven-publisher', name='buy02 Maven publisher',
-                 description='Publish Maven hosted artifacts; no delete or administration',
-                 privileges=publish, roles=['buy02-maven-reader'])]
-
-
 def validate_version(version):
     if not re.fullmatch(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-SNAPSHOT)?', version):
         raise NexusError('Use a version such as 1.0.0-SNAPSHOT, 1.0.0 or 1.0.1.')

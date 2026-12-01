@@ -461,54 +461,29 @@ Nexus should be writable and run as the non-root user with UID `200`. The
 
 ### 2. Set up Maven repositories
 
-**If Nexus is already initialized and you have a working credential file**, set
-the path to that file. This also replaces any path left over from a failed
-bootstrap attempt.
+Use one `nexus-ci` account for all Maven and Docker CI/CD operations. Keep
+administrator credentials limited to setup, outside CI. The existing setup
+command creates `nexus-ci` when missing and preserves its password on reruns.
+
+Sign in at [Nexus](http://127.0.0.1:8081), accept the Sonatype EULA and complete
+initial setup with anonymous access disabled. For repository configuration,
+load your existing private administrator environment without printing values:
 
 ```bash
 export NEXUS_MAVEN_ENV=/tmp/buy02-nexus-team.env
-```
-
-**If Nexus is fresh**, run the bootstrap block below. It checks for the
-initial administrator password before choosing a new credential path.
-
-```bash
-if docker exec buy02-nexus test -s /nexus-data/admin.password; then
-  export NEXUS_MAVEN_ENV="$(mktemp -d /tmp/buy02-nexus.XXXXXX)/maven.env"
-  python3 scripts/nexus/setup_credentials.py --bootstrap --generate \
-    --url http://127.0.0.1:8081 --file "$NEXUS_MAVEN_ENV"
-else
-  echo "Initial Nexus password unavailable. Use the existing credential file."
-fi
-```
-
-If you already set the admin password in the browser and need to create the
-file, omit `--bootstrap` to use your current password. If the Maven accounts
-already exist, run the helper interactively without `--generate` and supply the
-matching passwords. Use an unused path when creating a file.
-
-```bash
 set -a
-source "${NEXUS_MAVEN_ENV:?Set the path to your Nexus Maven credential file first}"
+source "${NEXUS_MAVEN_ENV:?Set the path to your existing Nexus credential file}"
 set +a
-```
-
-Sign in as `admin` at [Nexus](http://127.0.0.1:8081) using the password in the
-private file. Accept the Sonatype EULA in the browser, then complete the setup
-wizard with anonymous access disabled. Keep the existing admin password so the
-file still matches. Nexus can report HTTP 200 for its health endpoint while
-returning HTTP 403 for artifact requests until the EULA is accepted.
-
-```bash
 python3 scripts/nexus/manage.py provision
 ```
 
-Review the plan, then apply and verify it.
+Review the repository plan, then apply and verify it. These commands configure
+repositories and the minimal `nexus-ci` account. Setup saves its generated
+password privately for Jenkins; see the [single-account setup](docs/NEXUS_MAVEN_RUNBOOK.md#credentials-and-authentication).
 
 ```bash
 python3 scripts/nexus/manage.py provision --apply
 python3 scripts/nexus/manage.py verify-config
-python3 scripts/nexus/manage.py verify-access
 ```
 
 | Repository | Use |
@@ -520,7 +495,7 @@ python3 scripts/nexus/manage.py verify-access
 
 ### 3. Publish, retrieve and verify Maven artifacts
 
-On eligible main builds, Jenkins runs Maven's `deploy` phase after the
+On eligible main builds, Jenkins runs Maven's `deploy-file` goal after the
 SonarQube Quality Gates.
 For manual publishing, load the Buy02 application environment if needed for
 tests. `manage.py publish` builds and tests the services using
@@ -528,6 +503,9 @@ tests. `manage.py publish` builds and tests the services using
 dependency downloads through `maven-public`.
 
 ```bash
+unset NEXUS_ADMIN_USERNAME NEXUS_ADMIN_PASSWORD
+export NEXUS_CI_USERNAME=nexus-ci
+export NEXUS_CI_PASSWORD="$(cat jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD)"
 export NEXUS_MAVEN_CACHE="$(mktemp -d)"
 python3 scripts/nexus/manage.py publish product-service
 python3 scripts/nexus/manage.py verify-artifact product-service --local
@@ -555,16 +533,12 @@ unset NEXUS_MAVEN_CACHE
 
 ### 4. Publish and retrieve Docker images
 
-Reuse `.local/nexus-docker.env` if it contains the intended account credentials.
-If the file is missing, use the default usernames, enter an email address for
-each account, and press Enter at the password prompts to generate passwords.
-Keep the Maven credentials loaded for repository provisioning.
+Use the same `nexus-ci` account for Docker as for Maven. Load its existing
+private password file; do not generate separate reader/publisher credentials.
 
 ```bash
-test -f .local/nexus-docker.env || python3 scripts/nexus/setup_docker_credentials.py
-set -a
-source .local/nexus-docker.env
-set +a
+export NEXUS_CI_USERNAME=nexus-ci
+export NEXUS_CI_PASSWORD="$(cat jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD)"
 python3 scripts/nexus/registry.py
 ```
 

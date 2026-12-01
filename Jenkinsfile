@@ -19,9 +19,9 @@ pipeline {
         APP_SERVICES = "${services.join(' ')}"
         MAVEN_SETTINGS = "${env.WORKSPACE}/nexus/maven/settings.xml"
         NEXUS_URL = credentials('nexus-url')
-        NEXUS_READER = credentials('nexus-maven-reader')
-        NEXUS_READ_USERNAME = "${NEXUS_READER_USR}"
-        NEXUS_READ_PASSWORD = "${NEXUS_READER_PSW}"
+        NEXUS_CI = credentials('nexus-ci')
+        NEXUS_CI_USERNAME = "${NEXUS_CI_USR}"
+        NEXUS_CI_PASSWORD = "${NEXUS_CI_PSW}"
         NEXUS_JAVA_TRUSTSTORE = credentials('nexus-java-truststore')
         JAVA_TOOL_OPTIONS = "-Djavax.net.ssl.trustStore=\"${NEXUS_JAVA_TRUSTSTORE}\" -Djavax.net.ssl.trustStorePassword=changeit"
     }
@@ -215,7 +215,7 @@ pipeline {
             }
             steps {
                 withCredentials([
-                    usernamePassword(credentialsId: 'nexus-maven-publisher', usernameVariable: 'NEXUS_PUBLISH_USERNAME', passwordVariable: 'NEXUS_PUBLISH_PASSWORD')
+                    usernamePassword(credentialsId: 'nexus-ci', usernameVariable: 'NEXUS_CI_USERNAME', passwordVariable: 'NEXUS_CI_PASSWORD')
                 ]) {
                     sh(script: '''
                         set +x
@@ -289,7 +289,7 @@ pipeline {
                     steps {
                         withCredentials([
                             string(credentialsId: 'nexus-docker-registry', variable: 'NEXUS_DOCKER_REGISTRY'),
-                            usernamePassword(credentialsId: 'nexus-docker-publisher', usernameVariable: 'NEXUS_DOCKER_PUBLISH_USERNAME', passwordVariable: 'NEXUS_DOCKER_PUBLISH_PASSWORD')
+                            usernamePassword(credentialsId: 'nexus-ci', usernameVariable: 'NEXUS_CI_USERNAME', passwordVariable: 'NEXUS_CI_PASSWORD')
                         ]) {
                             sh '''
                                 set +x
@@ -297,8 +297,8 @@ pipeline {
                                 DOCKER_CONFIG=$(mktemp -d)
                                 export DOCKER_CONFIG
                                 trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-                                printf '%s\\n' "$NEXUS_DOCKER_PUBLISH_PASSWORD" |
-                                    docker login --username "$NEXUS_DOCKER_PUBLISH_USERNAME" --password-stdin "$NEXUS_DOCKER_REGISTRY"
+                                printf '%s\\n' "$NEXUS_CI_PASSWORD" |
+                                    docker login --username "$NEXUS_CI_USERNAME" --password-stdin "$NEXUS_DOCKER_REGISTRY"
 
                                 commit=$(git rev-parse --short=12 HEAD)
                                 mkdir -p reports/nexus
@@ -357,7 +357,7 @@ pipeline {
                         withCredentials([
                             file(credentialsId: 'buy01-env', variable: 'ENV_FILE'),
                             string(credentialsId: 'nexus-docker-registry', variable: 'NEXUS_DOCKER_REGISTRY'),
-                            usernamePassword(credentialsId: 'nexus-docker-reader', usernameVariable: 'NEXUS_DOCKER_READ_USERNAME', passwordVariable: 'NEXUS_DOCKER_READ_PASSWORD')
+                            usernamePassword(credentialsId: 'nexus-ci', usernameVariable: 'NEXUS_CI_USERNAME', passwordVariable: 'NEXUS_CI_PASSWORD')
                         ]) {
                             sh '''
                                 set +x
@@ -370,8 +370,8 @@ pipeline {
                                 trap 'rm -rf "$DOCKER_CONFIG"' EXIT
 
                                 node jenkins-lab/check-deploy-env.mjs "$ENV_FILE"
-                                printf '%s\\n' "$NEXUS_DOCKER_READ_PASSWORD" |
-                                    docker login --username "$NEXUS_DOCKER_READ_USERNAME" --password-stdin "$NEXUS_DOCKER_REGISTRY"
+                                printf '%s\\n' "$NEXUS_CI_PASSWORD" |
+                                    docker login --username "$NEXUS_CI_USERNAME" --password-stdin "$NEXUS_DOCKER_REGISTRY"
 
                                 pull_images() {
                                     test -r "$2" && test -s "$2" || { echo "Missing, empty or unreadable release manifest: $2" >&2; return 1; }
