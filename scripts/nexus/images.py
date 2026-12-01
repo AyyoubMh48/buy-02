@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from uuid import uuid4
 from urllib import error, parse, request
 
 from manage import ROOT, SERVICES, coordinates
@@ -206,7 +205,7 @@ def publish(args):
     names = SERVICES + (('frontend',) if args.include_frontend else ())
     source_tag, release_tag = tag(args.source_tag), tag(args.tag)
     # Inspect all sources and credentials before the first upload.
-    for prefix in ('NEXUS_DOCKER_PUBLISH', 'NEXUS_DOCKER_READ'):
+    for prefix in ('NEXUS_CI',):
         required(prefix + '_USERNAME')
         required(prefix + '_PASSWORD')
     entries = [dict(service=name, repository=host + '/buy02/' + name,
@@ -217,7 +216,7 @@ def publish(args):
     data = dict(schema=1, registry=host, source_tag=source_tag, git_commit=commit,
                 maven={name: ':'.join(coordinates(name)) for name in SERVICES}, images=entries)
     with tempfile.TemporaryDirectory(prefix='buy02-docker-publish-') as publisher:
-        login(publisher, host, 'NEXUS_DOCKER_PUBLISH')
+        login(publisher, host, 'NEXUS_CI')
         for item in entries:
             reference = item['repository'] + ':' + release_tag
             docker(['tag', item['service'] + ':' + source_tag, reference], publisher)
@@ -227,25 +226,14 @@ def publish(args):
                 raise NexusError('Push returned no manifest digest for ' + item['service'])
             item['digest'] = digests[-1]
             print('PUBLISHED ' + reference + '@' + item['digest'])
-    # Save uploaded digests even if reader verification fails, for safe retry/rollback.
+    # Save uploaded digests even if read-back verification fails, for safe retry/rollback.
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open('x') as stream:
         json.dump(data, stream, indent=2)
         stream.write('\n')
     with tempfile.TemporaryDirectory(prefix='buy02-docker-read-') as reader:
-        login(reader, host, 'NEXUS_DOCKER_READ')
+        login(reader, host, 'NEXUS_CI')
         pull(data, reader, smoke=True)
-        # Test a NEW tag so immutability cannot masquerade as reader access denial.
-        probe = host + '/buy02/rbac-probe:reader-' + uuid4().hex
-        docker(['tag', entries[0]['service'] + ':' + source_tag, probe], reader)
-        try:
-            result = docker(['push', probe], reader, check=False)
-            if result.returncode == 0 or not re.search(r'denied|unauthorized|not authorized|forbidden|403', result.stdout, re.I):
-                raise NexusError('Reader upload denial was not demonstrated; inspect Docker RBAC.')
-        finally:
-            # Remove only the temporary local probe tag, never a remote artifact.
-            docker(['image', 'rm', probe], reader)
-        print('VERIFIED reader cannot push a new image tag.')
     print('VERIFIED release manifest: ' + str(output))
 
 
@@ -258,7 +246,7 @@ def main():
     p = commands.add_parser('build', help='Build existing packaged application artifacts')
     p.add_argument('--source-tag', required=True)
     p.add_argument('--include-frontend', action='store_true')
-    p = commands.add_parser('publish', help='Push images, then pull/verify as reader')
+    p = commands.add_parser('publish', help='Push images, then pull/verify using nexus-ci')
     p.add_argument('--source-tag', required=True)
     p.add_argument('--tag', required=True)
     p.add_argument('--manifest', required=True)
@@ -298,7 +286,7 @@ def main():
                     else read_manifest(args.manifest, host))
             verify_tls(host)
             with tempfile.TemporaryDirectory(prefix='buy02-docker-read-') as reader:
-                login(reader, host, 'NEXUS_DOCKER_READ')
+                login(reader, host, 'NEXUS_CI')
                 pull(data, reader, smoke=True)
         else:
             host = registry(required('NEXUS_DOCKER_REGISTRY'))

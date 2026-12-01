@@ -36,6 +36,9 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None  # Never forward Authorization to a redirect target.
 
 
+EULA_REQUIRED = 'Sign in as admin and accept the Sonatype EULA in Nexus, then retry.'
+
+
 class Client:
     def __init__(self, prefix='NEXUS_ADMIN', anonymous=False):
         self.url = base_url(required('NEXUS_URL'))
@@ -63,7 +66,9 @@ class Client:
         except error.HTTPError as exc:
             if exc.code in allowed:
                 return exc
-            exc.close()
+            with exc:
+                if exc.code == 403 and b'eula' in exc.read(8192).lower():
+                    raise NexusError(f'HTTP 403 for {method} {path.split("?")[0]}. {EULA_REQUIRED}') from None
             hints = {400: 'Check the payload in the server Swagger API and repository version policy.',
                      401: 'Check username/password and complete the administrator setup wizard.',
                      403: 'Check repository privileges; never grant admin to the publishing account.',
@@ -94,6 +99,10 @@ class Client:
     def exists(self, path):
         with self.open('GET', path, allowed=(200, 404)) as response:
             return response.status == 200
+
+    def require_eula(self):
+        if not self.json('GET', '/system/eula').get('accepted'):
+            raise NexusError(EULA_REQUIRED)
 
     def digest(self, path):
         digest = hashlib.sha256()
@@ -159,19 +168,6 @@ def repository_plan(client, specs):
                 desired['group']['memberNames'] + current.get('group', {}).get('memberNames', [])))
         plan.append(('PUT', endpoint, payload, name))
     return plan
-
-
-def role_specs():
-    # Reading the group exposes its member content without granting direct proxy access.
-    read = ['nx-repository-view-maven2-maven-public-' + a for a in ('browse', 'read')]
-    publish = ['nx-repository-view-maven2-' + repo + '-' + action
-               for repo in ('maven-releases', 'maven-snapshots')
-               for action in ('browse', 'read', 'add', 'edit')]
-    return [dict(id='buy02-maven-reader', name='buy02 Maven reader',
-                 description='Authenticated Maven group resolution', privileges=read, roles=[]),
-            dict(id='buy02-maven-publisher', name='buy02 Maven publisher',
-                 description='Publish Maven hosted artifacts; no delete or administration',
-                 privileges=publish, roles=['buy02-maven-reader'])]
 
 
 def validate_version(version):

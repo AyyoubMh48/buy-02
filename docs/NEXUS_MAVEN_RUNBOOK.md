@@ -13,7 +13,7 @@ remain intact on the host as a rollback option.
   write-readiness and Windows browser checks returned 200. The verified backup
   and original `/var/lib/nexus` are preserved.
 - Authenticated provisioning, all six SNAPSHOT publications, downloads/checksums,
-  Maven retrieval, caching and RBAC checks passed. The approved final port 8081
+  Maven retrieval and caching checks passed. The approved final port 8081
   cutover also passed every requested check. See the completion report.
 
 ## Start, stop and inspect
@@ -64,22 +64,6 @@ docker exec buy02-nexus sh -c 'test -w /nexus-data/db && test -w /nexus-data/blo
 powershell.exe -NoProfile -NonInteractive -Command "(Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8081').StatusCode"
 ```
 
-Then verify the same six components at the new port without publishing or
-changing the private credential file:
-
-```bash
-python3 - <<'PYVERIFY'
-import os, sys
-sys.path.insert(0, 'scripts/nexus')
-from setup_credentials import load_private, DESTINATION, verify_snapshot_inventory
-from nexus_api import Client
-values = load_private(DESTINATION)
-values['NEXUS_URL'] = 'http://127.0.0.1:8081'
-os.environ.update(values)
-verify_snapshot_inventory(Client())
-PYVERIFY
-```
-
 Confirm the mount still names `buy02-nexus-data`; no restore or volume creation
 is part of this cutover. If checks fail, diagnose before any further recreation.
 The native installation and backup remain untouched.
@@ -91,38 +75,68 @@ never run both instances against one writable data directory.
 
 ## Credentials and authentication
 
-Create the private environment file interactively from the repository root:
+Use the single `nexus-ci` service account for Maven and Docker reads and
+publishing. The administrator is used only during setup, never by Jenkins.
+For a new PC, complete Nexus first login and EULA acceptance in the browser.
+In a private Bash terminal without shell tracing, enter the administrator
+password at the hidden prompt and run the existing setup command:
 
 ```bash
-python3 scripts/nexus/setup_credentials.py
-```
-
-The helper privately prompts for admin, reader and publisher usernames and
-passwords, plus the service-account email addresses. It saves
-`/tmp/nexus-migration-credentials.env` with mode 0600 and refuses to overwrite
-it. New files default to `http://127.0.0.1:8081`. Never print, commit or send the
-file. Subsequent commands load it without echoing values:
-
-```bash
-set -a
-source /tmp/nexus-migration-credentials.env
-set +a
 export NEXUS_URL=http://127.0.0.1:8081
+export NEXUS_ADMIN_USERNAME=admin
+read -r -s -p 'Current Nexus administrator password: ' NEXUS_ADMIN_PASSWORD
+export NEXUS_ADMIN_PASSWORD
 python3 scripts/nexus/manage.py provision
+python3 scripts/nexus/manage.py provision --apply
+unset NEXUS_ADMIN_USERNAME NEXUS_ADMIN_PASSWORD
 ```
 
-Run the plan first. If configuration is missing, review the plan, then apply
-only after confirming the proposed repository/role/account changes:
+Setup configures the Maven repositories, Docker repository/authentication realm,
+and one `nexus-ci` role and account. Its only permissions are browse/read on
+`maven-public` and browse/read/add/edit on `maven-releases`, `maven-snapshots`
+and `docker-hosted`. It has no delete, administrator or inherited permissions.
+Optional RBAC audits and artificial access probes are not part of setup.
+
+If the account is missing, setup generates a password and stores it with mode
+0600 in the ignored `jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD` file before
+creating the account. It never prints the password. An existing file or a
+privately supplied `NEXUS_CI_PASSWORD` environment value is reused. Reruns keep
+an existing account and its password; an existing account must be active and use
+only the `nexus-ci` role. Review any conflicting account in the Nexus UI.
+An empty or insecure password file stops account provisioning; setup never
+creates an account with an unsaved replacement password.
+
+The Jenkins startup script reads that same secret file, and JCasC creates one
+username/password credential with ID `nexus-ci` and username `nexus-ci`. Restart
+Jenkins after active builds finish and after installing the updated Jenkinsfile
+and JCasC configuration. Rebuild the Jenkins image to install the updated
+startup script, as described in the [Docker runbook](NEXUS_DOCKER_CI_RUNBOOK.md#5-connect-jenkins-and-configure-credentials).
+
+For an existing installation, setup leaves old accounts and stored Jenkins
+credentials in place. After a successful Maven publish and Docker push/pull
+with `nexus-ci`, retire the old project reader/publisher accounts and their
+Jenkins credentials in the respective administration UIs. Check that no older
+pipeline still uses them. This one-time migration is required to leave exactly
+one project service account; fresh installations create only `nexus-ci`.
+
+If the account already exists but its password is not available in a local
+secret file, setup does not reset it. For the one-time secure Jenkins setup,
+open **Manage Jenkins → Credentials → System → Global credentials**, add or
+update a **Username with password** credential, set ID and username to `nexus-ci`, and enter the
+existing password in the protected password field. For JCasC persistence, store
+that same password privately in `jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD`
+with mode 0600. Keep it outside Git; never paste it into logs or commands.
+
+For manual Maven/Docker commands, load the same account without printing it:
 
 ```bash
-python3 scripts/nexus/manage.py provision --apply
-python3 scripts/nexus/manage.py verify-config
+export NEXUS_CI_USERNAME=nexus-ci
+export NEXUS_CI_PASSWORD="$(cat jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD)"
 ```
 
-The admin account is for provisioning only. Maven resolution uses the reader;
-publishing uses the publisher. Do not put credentials in Maven settings,
-Compose, Git or command-line arguments. The REST client refuses remote plain
-HTTP and does not log credentials or response bodies.
+The existing Maven server IDs and Nexus URL remain unchanged. TLS verification
+and password-stdin Docker login remain required. Never use administrator
+credentials for builds or publishing.
 
 ## Repository layout and access
 
@@ -142,16 +156,13 @@ HTTP and does not log credentials or response bodies.
 
 For example, Maven reads a project dependency or plugin from `maven-public`.
 When a dependency comes from Maven Central, the group routes it through the
-`maven-central` proxy. The publisher uploads `0.0.1-SNAPSHOT` to
+`maven-central` proxy. `nexus-ci` uploads `0.0.1-SNAPSHOT` to
 `maven-snapshots` and a stable version such as `0.1.0` to
 `maven-releases`. Consumers can resolve either version through the same group.
 
-The Maven reader role should have browse/read on `maven-public`. The publisher
-inherits reader and has browse/read/add/edit on the two hosted repositories;
-it must not have delete or administration privileges. `verify-config` checks
-the configured repository policies, roles, accounts and anonymous access.
-Authenticated inventory and live policies passed; use these commands to verify
-a new instance or recheck after an approved cutover.
+The setup command maintains only the minimal `nexus-ci` role described above.
+`verify-config` checks repository configuration and readiness; it runs no optional
+permission audits.
 
 ## Build, publish, retrieve and cache
 
@@ -172,7 +183,6 @@ python3 scripts/nexus/manage.py publish all
 python3 scripts/nexus/manage.py verify-artifact discovery --local
 python3 scripts/nexus/manage.py resolve discovery
 python3 scripts/nexus/manage.py cache
-python3 scripts/nexus/manage.py verify-access
 ```
 
 There are six Maven services: discovery, gateway, user-service, product-service,
@@ -194,11 +204,11 @@ select and test an earlier artifact version through the normal release process;
 publish a new immutable release containing the rollback. Do not overwrite or
 delete the prior release.
 
-Authenticated publishing, artifact downloads/checksums, cache and RBAC passed
+Authenticated publishing, artifact downloads/checksums and cache passed
 on the current instance. Do not republish solely to recheck stored artifacts.
 
 To resolve an existing artifact through the Nexus group without publishing,
-run this from the repository root with the existing Maven reader credentials
+run this from the repository root with the existing `nexus-ci` credentials
 and Java truststore configured:
 
 ```bash
@@ -224,7 +234,7 @@ restore over the active volume. Protect backup files from Git and limit access.
 | Compose unhealthy | `docker compose ... ps` and `logs --tail=100 nexus`; allow startup time |
 | Port conflict | Check the selected localhost port with `ss -ltn`; do not broaden the bind address |
 | Blob store read-only | Check container UID 200, volume mount and Nexus logs; do not change ownership of native data |
-| Maven 401/403 | Check the correct private reader/publisher account and least-privilege roles |
+| Maven 401/403 | Check the nexus-ci password and its required repository permissions |
 | Maven 404 | Check repository URL, group membership and artifact coordinates |
 | Snapshot not found | Check that the version ends in `-SNAPSHOT` and use `resolve`/`-U` for metadata refresh |
 | Restore problem | Stop the container and restore only to a separate volume; preserve original and backup |
@@ -251,48 +261,13 @@ Compose creates the named volume when absent. No Windows username, WSL path or
 pre-existing volume is required. The current migrated host already uses
 8081; do not run the fresh-host bootstrap there.
 
-Bootstrap a fresh container without printing its generated password:
+Open http://127.0.0.1:8081 and complete first login, EULA acceptance and account
+setup through the Nexus web interface. Keep anonymous access disabled. Run
+`manage.py provision --apply` with private administrator credentials to configure
+the repositories and the single `nexus-ci` account described above.
 
-```bash
-python3 scripts/nexus/setup_credentials.py --url http://127.0.0.1:8081 --file /tmp/buy02-nexus-team.env --bootstrap
-```
-
-The admin password prompt is your NEW chosen password for this fresh instance.
-The helper captures the generated initial password privately, changes it to your
-chosen password, and stores the credentials outside Git. It never prints either
-password. Then open http://127.0.0.1:8081, sign in privately, accept the EULA and
-complete any initial setup wizard, keeping the chosen password and disabling
-anonymous access. Existing installations must use normal setup without
-`--bootstrap`. Rotate any previously exposed password through **Change password**
-before normal setup; secret-encryption-key rotation is deferred.
-
-```bash
-python3 scripts/nexus/setup_credentials.py --file /tmp/buy02-nexus-team.env --reuse --finish
-```
-
-This privately prompts, creates the external 0600 file exclusively, authenticates,
-prints inventory counts/repository names, reconciles repository/account/role
-configuration, builds/tests/deploys all six current SNAPSHOT coordinates,
-downloads and compares JAR/POM SHA-256 values, checks cache/RBAC, retrieves all
-six versions and queries their component entries. It stops on the first failure;
-no later step is reported as passed. For new reader/publisher accounts, Enter at
-the password prompt generates a random password stored only in the private file.
-For existing accounts, supply their existing passwords; provisioning does not
-reset them. To resume, use the same command with `--reuse --finish`; publishing
-may produce another timestamped SNAPSHOT build.
-
-For future publishing on the migrated instance, override the old saved endpoint
-in memory. This command builds and republishes; it was NOT needed for cutover
-verification and should not be rerun solely to inspect stored artifacts:
-
-```bash
-python3 scripts/nexus/setup_credentials.py --reuse --url http://127.0.0.1:8081 --finish
-```
-
-The preserved migration credential file can still contain port 18081. Load it
-and set `export NEXUS_URL=http://127.0.0.1:8081`
-in the shell; do not replace the private file automatically. Use the same
-settings and commands for either port.
+Follow the [README publishing and version checks](../README.md#3-publish-retrieve-and-verify-maven-artifacts)
+for publishing, retrieval and caching commands.
 
 ## Jenkins Maven publishing
 
@@ -302,14 +277,13 @@ endpoints append `/repository/maven-public/`, `/repository/maven-releases/`,
 runner cannot use its own localhost to reach the host; the CI owner must arrange
 an authenticated TLS endpoint or SSH tunnel without changing this loopback bind.
 
-CI configuration names: `NEXUS_URL`, `NEXUS_READ_USERNAME`,
-`NEXUS_READ_PASSWORD`, `NEXUS_PUBLISH_USERNAME`, `NEXUS_PUBLISH_PASSWORD`.
-Store passwords in the CI credential store and reserve administrator access
+CI configuration names: `NEXUS_URL`, `NEXUS_CI_USERNAME` and `NEXUS_CI_PASSWORD`.
+Use the single `nexus-ci` username/password credential in Jenkins and reserve administrator access
 for provisioning. On eligible main builds, Jenkins uses the Maven wrappers
 to upload the already-packaged JARs and original POMs with `deploy-file`.
 For example, the discovery SNAPSHOT invocation from `discovery/` is equivalent
 to the following. Run it only when an upload is intended. Jenkins supplies
-the publisher credentials through its credential store.
+the nexus-ci credentials through its credential store.
 
 ```bash
 bash ./mvnw -B -ntp -s ../nexus/maven/settings.xml \
@@ -321,18 +295,9 @@ bash ./mvnw -B -ntp -s ../nexus/maven/settings.xml \
 ```
 
 The goal uploads the JAR from Package Backend alongside the original POM.
-Jenkins uses the hosted snapshot metadata to find the timestamped filenames,
-then compares both hosted and group downloads with the local SHA-256 hashes.
 
 See the [Docker and CI runbook](NEXUS_DOCKER_CI_RUNBOOK.md#6-pipeline-behavior-and-acceptance)
 for the sequence of quality gates, artifact publishing, and deployment.
-
-## Deferred encryption warning
-
-The **Default Secret Encryption Key** warning is deferred security work. A
-custom key and re-encryption require a separately reviewed procedure and backup.
-No keys or secret-storage configuration are changed here. See
-[Sonatype's re-encryption documentation](https://help.sonatype.com/en/re-encryption-in-nexus-repository.html).
 
 ### Consistent Docker backup example (requires an approved service stop)
 
@@ -359,24 +324,6 @@ verified checksum, and copying the full archive as UID/GID 200; never extract
 into the live volume. Privileged extraction or ownership changes require
 separate approval. The preserved native backup remains the fallback for this
 migration and must not be replaced by this example.
-
-### Repair an invalid new-account password
-
-If provisioning rejects a service password shorter than 16 characters, repair
-only the invalid entries and resume in the same private terminal:
-
-```bash
-python3 scripts/nexus/setup_credentials.py --reuse --url http://127.0.0.1:8081 --repair-service-passwords && python3 scripts/nexus/setup_credentials.py --reuse --url http://127.0.0.1:8081 --finish
-```
-
-The repair performs a read-only administrator account lookup. Existing Nexus
-accounts and valid local credentials are preserved. It prompts only for short
-passwords belonging to accounts that do not yet exist. Typed passwords require
-at least 16 characters and confirmation; Enter generates a secure password
-without displaying it. Both repairs must complete before the private file is
-replaced atomically with mode 0600. Cancellation leaves the original file
-unchanged. No Nexus password reset is performed.
-
 
 The native archive represents the pre-publication migration state. Artifacts
 published since migration reside in the Docker volume, so retain it and make a

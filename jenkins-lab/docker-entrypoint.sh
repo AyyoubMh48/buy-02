@@ -107,30 +107,20 @@ else
 fi
 
 nexus_accounts_ready=true
-for account in NEXUS_READ NEXUS_PUBLISH NEXUS_DOCKER_READ NEXUS_DOCKER_PUBLISH; do
-    for field in USERNAME PASSWORD; do
-        key="${account}_${field}"
-        if [ ! -s "/run/secrets/$key" ]; then
-            nexus_accounts_ready=false
-            continue
-        fi
-        value=$(cat "/run/secrets/$key")
-        if [ -z "$value" ]; then
-            nexus_accounts_ready=false
-            continue
-        fi
-        export "$key=$value"
-    done
-done
-if [ "$nexus_accounts_ready" = true ]; then
-    NEXUS_CI_URL=$(cat /run/secrets/NEXUS_CI_URL 2>/dev/null || true)
-    NEXUS_CI_REGISTRY=$(cat /run/secrets/NEXUS_CI_REGISTRY 2>/dev/null || true)
-    export NEXUS_CI_URL="${NEXUS_CI_URL:-https://nexus.buy02.test:8443}"
-    export NEXUS_CI_REGISTRY="${NEXUS_CI_REGISTRY:-nexus.buy02.test:5443}"
+if [ -s /run/secrets/NEXUS_CI_PASSWORD ]; then
+    export NEXUS_CI_USERNAME=nexus-ci
+    export NEXUS_CI_PASSWORD="$(cat /run/secrets/NEXUS_CI_PASSWORD)"
+    [ -n "$NEXUS_CI_PASSWORD" ] || nexus_accounts_ready=false
 else
+    nexus_accounts_ready=false
+fi
+NEXUS_CI_URL=$(cat /run/secrets/NEXUS_CI_URL 2>/dev/null || true)
+NEXUS_CI_REGISTRY=$(cat /run/secrets/NEXUS_CI_REGISTRY 2>/dev/null || true)
+export NEXUS_CI_URL="${NEXUS_CI_URL:-https://nexus.buy02.test:8443}"
+export NEXUS_CI_REGISTRY="${NEXUS_CI_REGISTRY:-nexus.buy02.test:5443}"
+if [ "$nexus_accounts_ready" != true ]; then
     nexus_config_filters+=(-e '/# BEGIN NEXUS ACCOUNTS/,/# END NEXUS ACCOUNTS/d')
-    nexus_config_filters+=(-e '/# BEGIN NEXUS ENDPOINTS/,/# END NEXUS ENDPOINTS/d')
-    echo 'Nexus account files are incomplete; configure the four Nexus service accounts to enable publishing.' >&2
+    echo 'Nexus CI password is missing; configure nexus-ci to enable publishing.' >&2
 fi
 
 if [ "${#nexus_config_filters[@]}" -gt 0 ]; then

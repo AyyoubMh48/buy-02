@@ -14,29 +14,26 @@ read/write readiness, Windows HTTP, and blob-store writability checks on
 final port 8081. The native installation, its `/var/lib/nexus` data and
 verified backup remain available for rollback.
 
-Authenticated repository/user/role inventory, six SNAPSHOT publications, caching,
-artifact checksum/retrieval and RBAC checks passed. Final port 8081 cutover
+Authenticated repository inventory, six SNAPSHOT publications, caching and
+artifact checksum/retrieval checks passed. Final port 8081 cutover
 was explicitly approved and completed successfully. See the [completion status](NEXUS_COMPLETION_REPORT.md).
 
 ## Repository and Maven flow
 
 `maven-releases` accepts immutable releases; `maven-snapshots` accepts
 development snapshots; `maven-central` caches public dependencies; and
-`maven-public` is the read group. Maven uses the reader account for dependency
-resolution and the publisher account for deployment. The administrator is not
-used by builds. Reader must not publish; publisher has no delete or admin
-permissions.
-
-Create credentials with `python3 scripts/nexus/setup_credentials.py`. The
-helper prompts privately and writes a mode-0600 environment file outside Git.
-Load it into the current shell without printing values, then follow the
-[Maven runbook](NEXUS_MAVEN_RUNBOOK.md) for provisioning and verification.
+`maven-public` is the read group. Maven uses `nexus-ci` for dependency
+resolution and publishing. The administrator is not
+used by builds. Setup creates only the minimal `nexus-ci` account and role; existing passwords are preserved.
+Reuse existing private `nexus-ci` credentials without printing values,
+then follow the [Maven runbook](NEXUS_MAVEN_RUNBOOK.md) for repository setup and
+publishing.
 
 The six Maven services are discovery, gateway, user-service, product-service,
 media-service and order-service. The existing `manage.py` tooling audits local
-configuration, provisions repositories/accounts, builds and publishes,
-downloads artifacts for SHA-256 comparison, resolves versions, verifies proxy
-caching and exercises access controls. All six 0.0.1-SNAPSHOT publications are confirmed and verified.
+configuration, provisions repositories, builds and publishes,
+downloads artifacts for SHA-256 comparison, resolves versions and verifies proxy
+caching. All six 0.0.1-SNAPSHOT publications are confirmed and verified.
 
 ## Operations and rollback
 

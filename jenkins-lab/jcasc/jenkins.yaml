@@ -96,24 +96,9 @@ credentials:
                   # BEGIN NEXUS ACCOUNTS
                   - usernamePassword:
                         scope: GLOBAL
-                        id: "nexus-maven-reader"
-                        username: "${NEXUS_READ_USERNAME}"
-                        password: "${NEXUS_READ_PASSWORD}"
-                  - usernamePassword:
-                        scope: GLOBAL
-                        id: "nexus-maven-publisher"
-                        username: "${NEXUS_PUBLISH_USERNAME}"
-                        password: "${NEXUS_PUBLISH_PASSWORD}"
-                  - usernamePassword:
-                        scope: GLOBAL
-                        id: "nexus-docker-reader"
-                        username: "${NEXUS_DOCKER_READ_USERNAME}"
-                        password: "${NEXUS_DOCKER_READ_PASSWORD}"
-                  - usernamePassword:
-                        scope: GLOBAL
-                        id: "nexus-docker-publisher"
-                        username: "${NEXUS_DOCKER_PUBLISH_USERNAME}"
-                        password: "${NEXUS_DOCKER_PUBLISH_PASSWORD}"
+                        id: "nexus-ci"
+                        username: "nexus-ci"
+                        password: "${NEXUS_CI_PASSWORD}"
                   # END NEXUS ACCOUNTS
 
                   # BEGIN SONAR CREDENTIALS

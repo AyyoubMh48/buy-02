@@ -1,4 +1,4 @@
-"""Regression tests for Docker permission boundaries and publishing failure paths."""
+"""Regression tests for Docker authentication and publishing failure paths."""
 import copy
 import json
 import os
@@ -14,11 +14,7 @@ from nexus_api import NexusError
 import registry
 
 ENV = {
-    'NEXUS_ADMIN_USERNAME': 'admin',
-    'NEXUS_DOCKER_READ_USERNAME': 'image-reader', 'NEXUS_DOCKER_READ_PASSWORD': 'r' * 24,
-    'NEXUS_DOCKER_READ_EMAIL': 'reader@example.test',
-    'NEXUS_DOCKER_PUBLISH_USERNAME': 'image-publisher', 'NEXUS_DOCKER_PUBLISH_PASSWORD': 'p' * 24,
-    'NEXUS_DOCKER_PUBLISH_EMAIL': 'publisher@example.test',
+    'NEXUS_CI_USERNAME': 'nexus-ci', 'NEXUS_CI_PASSWORD': 'p' * 24,
     'NEXUS_DOCKER_REGISTRY': 'localhost:5443',
 }
 IMAGE_ID = 'sha256:' + 'a' * 64
@@ -29,11 +25,6 @@ class Server:
     def __init__(self):
         self.repository = copy.deepcopy(registry.DESIRED)
         self.realms = ['NexusAuthenticatingRealm', 'DockerToken']
-        self.roles = registry.roles()
-        self.users = [dict(userId=ENV[prefix + '_USERNAME'], source='default',
-                           roles=[role], status='active') for prefix, role in
-                      [('NEXUS_DOCKER_READ', 'buy02-docker-reader'),
-                       ('NEXUS_DOCKER_PUBLISH', 'buy02-docker-publisher')]]
         self.calls = []
 
     def json(self, method, path, payload=None):
@@ -46,12 +37,6 @@ class Server:
             return self.repository
         if path == '/security/realms/active':
             return self.realms
-        if path == '/security/roles':
-            return self.roles
-        if path.startswith('/security/users?'):
-            return self.users
-        if path == '/security/anonymous':
-            return {'enabled': False}
         raise AssertionError(path)
 
 
@@ -71,15 +56,6 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(changes, [('PUT', '/security/realms/active',
                                    ['NexusAuthenticatingRealm', 'CustomRealm', 'DockerToken'])])
 
-    def test_existing_maven_account_cannot_be_taken_over(self):
-        self.server.users[0]['roles'] = ['buy02-maven-reader']
-        with self.assertRaises(NexusError):
-            registry.plan(self.server)
-
-    def test_existing_privileged_role_is_refused(self):
-        self.server.roles[0]['privileges'].append('nx-all')
-        with self.assertRaises(NexusError):
-            registry.plan(self.server)
 
     def test_blob_store_migration_is_refused(self):
         self.server.repository['storage']['blobStoreName'] = 'existing-blobs'
@@ -92,18 +68,6 @@ class RegistryTests(unittest.TestCase):
         changes = registry.plan(self.server)
         self.assertEqual(changes[0][2]['cleanup'], {'policyNames': ['keep-me']})
         self.assertEqual(changes[0][2]['storage']['writePolicy'], 'ALLOW_ONCE')
-
-    def test_reader_and_publisher_must_differ(self):
-        os.environ['NEXUS_DOCKER_PUBLISH_USERNAME'] = ENV['NEXUS_DOCKER_READ_USERNAME']
-        with self.assertRaises(NexusError):
-            registry.plan(self.server)
-
-    def test_roles_never_grant_delete_or_admin(self):
-        for role in registry.roles():
-            self.assertFalse(role['roles'])
-            for privilege in role['privileges']:
-                self.assertTrue(privilege.startswith('nx-repository-view-docker-docker-hosted-'))
-                self.assertNotIn(privilege.rsplit('-', 1)[1], ('delete', '*'))
 
 
 class ImageTests(unittest.TestCase):
@@ -139,17 +103,17 @@ class ImageTests(unittest.TestCase):
     def test_password_uses_stdin_and_admin_is_removed(self, run):
         os.environ['NEXUS_ADMIN_PASSWORD'] = 'never-pass-to-docker'
         run.return_value = subprocess.CompletedProcess([], 0, 'ok')
-        images.login('/tmp/isolated', 'localhost:5443', 'NEXUS_DOCKER_READ')
+        images.login('/tmp/isolated', 'localhost:5443', 'NEXUS_CI')
         args, kwargs = run.call_args
-        self.assertNotIn(ENV['NEXUS_DOCKER_READ_PASSWORD'], args[0])
-        self.assertEqual(kwargs['input'], ENV['NEXUS_DOCKER_READ_PASSWORD'] + '\n')
+        self.assertNotIn(ENV['NEXUS_CI_PASSWORD'], args[0])
+        self.assertEqual(kwargs['input'], ENV['NEXUS_CI_PASSWORD'] + '\n')
         self.assertNotIn('NEXUS_ADMIN_PASSWORD', kwargs['env'])
 
     @patch('images.subprocess.run')
     def test_login_error_does_not_echo_server_response(self, run):
         run.return_value = subprocess.CompletedProcess([], 1, 'private-response')
         with self.assertRaises(NexusError) as caught:
-            images.login('/tmp/isolated', 'localhost:5443', 'NEXUS_DOCKER_READ')
+            images.login('/tmp/isolated', 'localhost:5443', 'NEXUS_CI')
         self.assertNotIn('private-response', str(caught.exception))
 
     def manifest(self):
@@ -273,16 +237,13 @@ class ImageTests(unittest.TestCase):
             docker.assert_not_called()
             self.assertEqual(path.read_text(), 'existing-evidence')
 
-    def publish_with_fake_docker(self, folder, *, fail_push=False, fail_pull=False, allow_reader_push=False):
+    def publish_with_fake_docker(self, folder, *, fail_push=False, fail_pull=False):
         configs = []
 
         def fake_docker(args, config=None, password=None, check=True):
             if config:
                 configs.append(config)
             if args[0] == 'push':
-                if '/rbac-probe:' in args[1]:
-                    return subprocess.CompletedProcess([], 0 if allow_reader_push else 1,
-                                                       '' if allow_reader_push else 'error from registry: access to the requested resource is not authorized')
                 if fail_push:
                     raise NexusError('registry upload failed')
                 return subprocess.CompletedProcess([], 0, 'digest: ' + DIGEST)
@@ -313,10 +274,6 @@ class ImageTests(unittest.TestCase):
             manifest = images.read_manifest(Path(folder) / 'release.json', 'localhost:5443')
             self.assertEqual(len(manifest['images']), 7)
 
-    def test_reader_unexpected_upload_permission_fails_verification(self):
-        with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(NexusError, 'denial was not demonstrated'):
-                self.publish_with_fake_docker(folder, allow_reader_push=True)
 
     def test_complete_release_contains_all_seven_verified_images(self):
         with tempfile.TemporaryDirectory() as folder:
