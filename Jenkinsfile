@@ -27,40 +27,137 @@ pipeline {
     }
 
     stages {
-        stage('Build Backend') {
+        stage('Docker Check') {
             steps {
-                script {
-                    for (service in backendServices) {
-                        if (service == 'gateway') {
-                            withCredentials([file(credentialsId: 'buy01-env', variable: 'ENV_FILE')]) {
-                                dir(service) {
-                                    sh '''
-                                        set +x
-                                        set -a
-                                        . "$ENV_FILE"
-                                        set +a
-                                        bash ./mvnw -s "$MAVEN_SETTINGS" -B clean verify
-                                    '''
-                                }
-                            }
-                        } else {
-                            dir(service) {
-                                sh 'bash ./mvnw -s "$MAVEN_SETTINGS" -B clean verify'
-                            }
-                        }
+                sh 'docker version'
+            }
+        }
+
+        // ========================================
+        // 2. Backend Tests
+        // ========================================
+        stage('Product Service Tests') {
+            steps {
+                dir('product-service') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
+                }
+            }
+        }
+
+        stage('User Service Tests') {
+            steps {
+                dir('user-service') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
+                }
+            }
+        }
+
+        stage('Media Service Tests') {
+            steps {
+                dir('media-service') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
+                }
+            }
+        }
+
+        stage('Order Service Tests') {
+            steps {
+                dir('order-service') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
+                }
+            }
+        }
+
+        stage('Gateway Tests') {
+            steps {
+                withCredentials([
+                    file(
+                        credentialsId: 'buy01-env',
+                        variable: 'ENV_FILE'
+                    )
+                ]) {
+                    dir('gateway') {
+                        sh '''
+                            set +x
+                            set -a
+                            . "$ENV_FILE"
+                            set +a
+                            bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test
+                        '''
                     }
                 }
             }
         }
 
-        stage('Build Frontend') {
+        stage('Discovery Tests') {
+            steps {
+                dir('discovery') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
+                }
+            }
+        }
+
+        stage('Frontend Tests') {
             steps {
                 dir('frontend') {
-                    sh '''
-                        npm ci
-                        CI=true npm run test:coverage
-                        npm run build
-                    '''
+                    sh 'npm ci'
+                    sh 'CI=true npm run test:coverage'
+                }
+            }
+        }
+
+        // ========================================
+        // 3. Package Backend + JaCoCo XML report
+        // ========================================
+        // Tests already ran. No clean here: preserve target/jacoco.exec.
+        stage('Package Backend') {
+            steps {
+                dir('product-service') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
+                }
+                dir('user-service') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
+                }
+                dir('media-service') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
+                }
+                dir('order-service') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
+                }
+                withCredentials([file(credentialsId: 'buy01-env', variable: 'ENV_FILE')]) {
+                    dir('gateway') {
+                        sh '''
+                            set +x
+                            set -a
+                            . "$ENV_FILE"
+                            set +a
+                            bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests
+                        '''
+                    }
+                }
+                dir('discovery') {
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
+                }
+            }
+        }
+
+        // ========================================
+        // 4. Check Backend Artifacts
+        // ========================================
+        stage('Check Backend Artifacts') {
+            steps {
+                sh 'python3 scripts/nexus/images.py check-jars'
+            }
+        }
+
+        // ========================================
+        // 5. Frontend CI
+        // ========================================
+        stage('Package Frontend') {
+            steps {
+                dir('frontend') {
+                    sh 'npm run build'
+                    sh 'ls -la dist/frontend/browser'
                 }
             }
         }
@@ -109,7 +206,7 @@ pipeline {
             }
         }
 
-        stage('Publish Maven Artifacts') {
+        stage('Publish Maven Artifacts to Nexus') {
             when {
                 expression {
                     env.BRANCH_NAME == 'main' && !env.CHANGE_ID &&
@@ -120,16 +217,50 @@ pipeline {
                 withCredentials([
                     usernamePassword(credentialsId: 'nexus-maven-publisher', usernameVariable: 'NEXUS_PUBLISH_USERNAME', passwordVariable: 'NEXUS_PUBLISH_PASSWORD')
                 ]) {
-                    sh '''
+                    sh(script: '''
                         set +x
+                        set -eu
+                        publish_plan=$(python3 - <<'PY'
+                        from pathlib import Path
+                        from xml.etree import ElementTree as ET
+
+                        ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+                        services = ('discovery', 'gateway', 'user-service', 'product-service',
+                                    'media-service', 'order-service')
+                        for service in services:
+                            pom = Path(service) / 'pom.xml'
+                            project = ET.parse(pom).getroot()
+                            group, artifact, version = (
+                                project.findtext('m:' + key, default='', namespaces=ns).strip()
+                                for key in ('groupId', 'artifactId', 'version')
+                            )
+                            if not all((group, artifact, version)):
+                                raise SystemExit(f'Missing Maven coordinates: {pom}')
+                            jar = Path(service) / 'target' / f'{artifact}-{version}.jar'
+                            if not jar.is_file() or jar.stat().st_size == 0:
+                                raise SystemExit(f'Missing or empty packaged JAR: {jar}')
+                            snapshot = version.endswith('-SNAPSHOT')
+                            repository = 'maven-snapshots' if snapshot else 'maven-releases'
+                            server = 'nexus-snapshots' if snapshot else 'nexus-releases'
+                            print(service, group, artifact, version, repository, server)
+                        PY
+                        )
                         export NEXUS_URL="${NEXUS_URL%/}"
-                        for service in $BACKEND_SERVICES; do
+                        while read -r service group artifact version repository server; do
+                            jar="$WORKSPACE/$service/target/$artifact-$version.jar"
+                            pom="$WORKSPACE/$service/pom.xml"
                             (
                                 cd "$service"
-                                bash ./mvnw -s "$MAVEN_SETTINGS" -B -ntp -DskipTests deploy
+                                bash ./mvnw -s "$MAVEN_SETTINGS" -B -ntp \\
+                                    org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \\
+                                    -DrepositoryId="$server" -Durl="$NEXUS_URL/repository/$repository/" \\
+                                    -DgroupId="$group" -DartifactId="$artifact" -Dversion="$version" \\
+                                    -Dpackaging=jar -Dfile="$jar" -DpomFile="$pom" -DgeneratePom=false
                             )
-                        done
-                    '''
+                        done <<PLAN
+                        $publish_plan
+                        PLAN
+                    '''.stripIndent(24))
                 }
             }
         }
@@ -137,6 +268,7 @@ pipeline {
         stage('Build Images') {
             steps {
                 sh '''
+                    set -eu
                     for service in $APP_SERVICES; do
                         docker build --load -t "$service:$BUILD_NUMBER" "$service"
                     done
@@ -161,7 +293,9 @@ pipeline {
                         ]) {
                             sh '''
                                 set +x
-                                export DOCKER_CONFIG="$(mktemp -d)"
+                                set -eu
+                                DOCKER_CONFIG=$(mktemp -d)
+                                export DOCKER_CONFIG
                                 trap 'rm -rf "$DOCKER_CONFIG"' EXIT
                                 printf '%s\\n' "$NEXUS_DOCKER_PUBLISH_PASSWORD" |
                                     docker login --username "$NEXUS_DOCKER_PUBLISH_USERNAME" --password-stdin "$NEXUS_DOCKER_REGISTRY"
@@ -230,7 +364,9 @@ pipeline {
                                 project="${DEPLOY_PROJECT:-buy01}"
                                 state="/var/jenkins_home/deploy-secrets/$project"
                                 manifest="reports/nexus/release-$BUILD_NUMBER.images"
-                                export DOCKER_CONFIG="$(mktemp -d)"
+                                set -eu
+                                DOCKER_CONFIG=$(mktemp -d)
+                                export DOCKER_CONFIG
                                 trap 'rm -rf "$DOCKER_CONFIG"' EXIT
 
                                 node jenkins-lab/check-deploy-env.mjs "$ENV_FILE"
@@ -238,8 +374,10 @@ pipeline {
                                     docker login --username "$NEXUS_DOCKER_READ_USERNAME" --password-stdin "$NEXUS_DOCKER_REGISTRY"
 
                                 pull_images() {
+                                    test -r "$2" && test -s "$2" || { echo "Missing, empty or unreadable release manifest: $2" >&2; return 1; }
                                     while read -r service image; do
-                                        docker pull "$image" && docker tag "$image" "$service:$1" || return 1
+                                        docker pull "$image" || { echo "Failed to pull $image" >&2; return 1; }
+                                        docker tag "$image" "$service:$1" || { echo "Failed to tag $service:$1" >&2; return 1; }
                                     done < "$2"
                                 }
 
@@ -248,7 +386,7 @@ pipeline {
                                         up -d --pull never --wait --wait-timeout 300
                                 }
 
-                                pull_images "$BUILD_NUMBER" "$manifest"
+                                pull_images "$BUILD_NUMBER" "$manifest" || { echo 'Image preparation failed; deployment aborted.' >&2; exit 1; }
                                 if deploy "$BUILD_NUMBER"; then
                                     mkdir -p "$state/releases"
                                     cp "$manifest" "$state/releases/"
@@ -269,7 +407,7 @@ pipeline {
 
                                 previous_manifest="$state/releases/release-$previous.images"
                                 if [ -f "$previous_manifest" ]; then
-                                    pull_images "$previous" "$previous_manifest"
+                                    pull_images "$previous" "$previous_manifest" || { echo 'Rollback image preparation failed.' >&2; exit 1; }
                                 elif [ -f "$state/releases/release-$previous.json" ]; then
                                     node -e '
                                         const { images } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
@@ -277,9 +415,15 @@ pipeline {
                                             console.log(service, repository + "@" + digest);
                                         }
                                     ' "$state/releases/release-$previous.json" > "$DOCKER_CONFIG/previous.images"
-                                    pull_images "$previous" "$DOCKER_CONFIG/previous.images"
+                                    pull_images "$previous" "$DOCKER_CONFIG/previous.images" || { echo 'Rollback image preparation failed.' >&2; exit 1; }
+                                else
+                                    echo "Rollback manifest missing for build $previous: $previous_manifest (or legacy .json)" >&2
+                                    exit 1
                                 fi
-                                deploy "$previous"
+                                if ! deploy "$previous"; then
+                                    echo "Rollback to build $previous failed to restore healthy services." >&2
+                                    exit 1
+                                fi
                                 echo "Rolled back to build $previous"
                                 exit 1
                             '''

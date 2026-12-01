@@ -1,17 +1,20 @@
 """Regression tests for Docker permission boundaries and publishing failure paths."""
 import copy
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 import images
 from nexus_api import NexusError
 import registry
+import setup_docker_credentials
 
 ENV = {
     'NEXUS_ADMIN_USERNAME': 'admin',
@@ -23,6 +26,130 @@ ENV = {
 }
 IMAGE_ID = 'sha256:' + 'a' * 64
 DIGEST = 'sha256:' + 'b' * 64
+
+
+class AutomaticCredentialSetupTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.admin_file = self.root / 'admin-password'
+        self.admin_file.write_text('administrator-only-private-value\n')
+        self.admin_file.chmod(0o600)
+        self.args = SimpleNamespace(admin_password_file=self.admin_file,
+                                    file=self.root / '.local/nexus-docker.env',
+                                    url='http://127.0.0.1:8081')
+        self.client = Mock()
+        self.client.json.return_value = []
+        self.client.open.return_value = contextlib.nullcontext()
+        for target, value in [('setup_docker_credentials.ROOT', self.root),
+                              ('setup_docker_credentials.Client', Mock(return_value=self.client)),
+                              ('manage.provision', Mock()), ('registry.plan', Mock(return_value=[]))]:
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_automatic_setup_generates_four_private_accounts_without_exposing_admin(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            setup_docker_credentials.automatic_setup(self.args)
+        directory = self.root / 'jenkins-lab/jenkins-secrets'
+        passwords = []
+        for prefix, username in setup_docker_credentials.ACCOUNTS:
+            self.assertEqual((directory / (prefix + '_USERNAME')).read_text(), username)
+            path = directory / (prefix + '_PASSWORD')
+            passwords.append(path.read_text())
+            self.assertGreaterEqual(len(passwords[-1]), 16)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(set(passwords)), 4)
+        self.assertEqual((directory / 'NEXUS_CI_URL').read_text(), 'https://nexus.buy02.test:8443')
+        for path in [self.args.file, self.root / '.local/nexus-maven.env']:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn('NEXUS_ADMIN', path.read_text())
+            self.assertIn('NEXUS_URL=http://127.0.0.1:8081', path.read_text())
+        for password in passwords + ['administrator-only-private-value']:
+            self.assertNotIn(password, output.getvalue())
+        self.assertFalse((directory / 'NEXUS_ADMIN_PASSWORD').exists())
+        self.assertEqual(self.client.open.call_count, 4)
+
+    def test_automatic_setup_reuses_saved_passwords_on_rerun(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            setup_docker_credentials.automatic_setup(self.args)
+            before = self.args.file.read_bytes()
+            with patch('setup_docker_credentials.secrets.token_urlsafe', side_effect=AssertionError('must reuse')):
+                setup_docker_credentials.automatic_setup(self.args)
+        self.assertEqual(self.args.file.read_bytes(), before)
+
+    def test_automatic_setup_applies_existing_maven_and_docker_provisioning(self):
+        payload = {'userId': 'fixture-docker-reader', 'password': 'private-fixture-value'}
+        with patch('manage.provision') as provision, \
+             patch('registry.plan', side_effect=[[('POST', '/security/users', payload)], []]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            setup_docker_credentials.automatic_setup(self.args)
+        self.assertTrue(provision.call_args.args[0].apply)
+        self.client.json.assert_any_call('POST', '/security/users', payload)
+        self.assertNotIn('private-fixture-value', output.getvalue())
+
+    def test_existing_account_names_get_new_names_instead_of_password_resets(self):
+        self.client.json.return_value = [dict(userId=name) for _, name in setup_docker_credentials.ACCOUNTS]
+        with contextlib.redirect_stdout(io.StringIO()):
+            setup_docker_credentials.automatic_setup(self.args)
+        directory = self.root / 'jenkins-lab/jenkins-secrets'
+        for prefix, default in setup_docker_credentials.ACCOUNTS:
+            actual = (directory / (prefix + '_USERNAME')).read_text()
+            self.assertNotEqual(actual, default)
+            self.assertTrue(actual.startswith(default + '-'))
+        self.assertFalse(any(call.args[0] == 'PUT' for call in self.client.json.call_args_list))
+
+    def test_bad_admin_authentication_creates_no_service_files(self):
+        self.client.require_eula.side_effect = NexusError('HTTP 401')
+        with self.assertRaises(NexusError):
+            setup_docker_credentials.automatic_setup(self.args)
+        self.assertFalse(self.args.file.exists())
+        self.assertFalse((self.root / '.local/nexus-maven.env').exists())
+
+    def test_cli_reports_missing_admin_file_without_creating_credentials(self):
+        missing = self.root / 'missing-admin'
+        with patch('sys.argv', ['setup', '--auto', '--admin-password-file', str(missing)]), \
+             contextlib.redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(setup_docker_credentials.main(), 1)
+        self.assertIn('password file not found', output.getvalue())
+        self.assertFalse((self.root / '.local').exists())
+
+    def test_saved_wrong_password_is_not_exported_to_jenkins(self):
+        self.client.open.side_effect = NexusError('HTTP 401')
+        with self.assertRaises(NexusError):
+            setup_docker_credentials.automatic_setup(self.args)
+        self.assertTrue(self.args.file.exists())
+        self.assertFalse((self.root / 'jenkins-lab/jenkins-secrets').exists())
+
+    def test_provisioning_failure_preserves_passwords_for_resuming_without_exporting_jenkins(self):
+        with patch('manage.provision', side_effect=NexusError('fixture failure')):
+            with self.assertRaises(NexusError):
+                setup_docker_credentials.automatic_setup(self.args)
+        self.assertTrue(self.args.file.exists())
+        self.assertTrue((self.root / '.local/nexus-maven.env').exists())
+        self.assertFalse((self.root / 'jenkins-lab/jenkins-secrets').exists())
+
+    def test_admin_secret_file_requires_private_permissions_and_no_symlink(self):
+        self.admin_file.chmod(0o644)
+        with self.assertRaises(NexusError):
+            setup_docker_credentials.automatic_setup(self.args)
+        self.admin_file.chmod(0o600)
+        link = self.root / 'admin-link'
+        link.symlink_to(self.admin_file)
+        self.args.admin_password_file = link
+        with self.assertRaises(OSError):
+            setup_docker_credentials.automatic_setup(self.args)
+
+    def test_interactive_short_password_retries_then_generates_instead_of_aborting(self):
+        with patch('sys.argv', ['setup', '--file', str(self.args.file)]), \
+             patch('builtins.input', side_effect=['', 'reader@example.test', '', 'publisher@example.test']), \
+             patch('setup_docker_credentials.getpass.getpass', side_effect=['short', '', '']), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(setup_docker_credentials.main(), 0)
+        self.assertTrue(self.args.file.exists())
+        self.assertIn('try again', output.getvalue())
+        self.assertNotIn('short', output.getvalue())
 
 
 class Server:

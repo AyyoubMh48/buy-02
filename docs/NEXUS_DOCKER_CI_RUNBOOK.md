@@ -54,11 +54,38 @@ Connector 8082 is internal and is never published to the host. Never use
 
 ## 2. Create Docker accounts and provision the repository
 
+For automatic setup of both Maven and Docker accounts, use the current Nexus
+administrator password from a private mode-0600 file:
+
+```bash
+python3 scripts/nexus/setup_docker_credentials.py --auto \
+  --admin-password-file /path/to/nexus-admin-password
+```
+
+This command authenticates against the local Nexus at `http://127.0.0.1:8081`,
+checks EULA acceptance, generates strong service passwords, provisions the
+Maven/Docker repositories and permissions, and writes the Jenkins Nexus bindings.
+Use `--url` for another endpoint; remote endpoints require HTTPS. A SonarQube
+bootstrap token is not a Nexus administrator password.
+
+Private service files are saved as `.local/nexus-maven.env` and
+`.local/nexus-docker.env` with mode 0600. Reruns reuse these files. If a default
+username already exists and no saved credential file is available, setup chooses
+a new name instead of resetting that account. The administrator password is
+never copied into the service files or Jenkins bindings. After active builds
+finish, restart Jenkins to load the bindings. Existing local CA and Java
+truststore configuration must already be in place as described above.
+
+The interactive Docker-only setup remains available. Stop on setup errors so
+the shell does not try to source a file that was never created:
+
 Load your own Maven administrator environment privately, as documented in the
 Maven runbook. Administrator credentials are needed only for provisioning.
 Create a separate private file for the Docker reader and publisher:
 
 ```bash
+(
+set -e
 python3 scripts/nexus/setup_docker_credentials.py
 set -a
 source /tmp/buy02-nexus-team.env
@@ -71,6 +98,7 @@ python3 scripts/nexus/registry.py
 python3 scripts/nexus/registry.py --apply
 python3 scripts/nexus/registry.py --verify
 unset NEXUS_ADMIN_USERNAME NEXUS_ADMIN_PASSWORD
+)
 ```
 
 Supply existing passwords for existing accounts; Enter generates passwords only
