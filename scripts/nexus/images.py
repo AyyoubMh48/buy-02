@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Build, publish and retrieve Buy02 images with isolated Docker credentials."""
 import argparse
+import base64
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -78,6 +81,65 @@ def login(config, host, prefix):
 
 def image_id(reference, config=None):
     return docker(['image', 'inspect', '--format', '{{.Id}}', reference], config).stdout.strip()
+
+
+def registry_digest(reference, loopback_connect_host=None):
+    host, image = reference.split('/', 1)
+    repository, release_tag = image.rsplit(':', 1)
+    registry(host)
+    url = parse.urlsplit('https://' + host)
+    context = ssl.create_default_context(cafile=os.environ.get('NEXUS_CA_BUNDLE') or None)
+    connection = http.client.HTTPSConnection(host, context=context, timeout=30)
+    if url.hostname in ('localhost', '127.0.0.1') and loopback_connect_host:
+        # Keep the registry's original Host header and TLS identity on the Compose network.
+        connection._create_connection = lambda address, *args: socket.create_connection(
+            (loopback_connect_host, address[1]), *args)
+    path = '/v2/' + parse.quote(repository, safe='/') + '/manifests/' + parse.quote(release_tag, safe='')
+    headers = {'Accept': ', '.join((
+        'application/vnd.oci.image.index.v1+json',
+        'application/vnd.docker.distribution.manifest.list.v2+json',
+        'application/vnd.oci.image.manifest.v1+json',
+        'application/vnd.docker.distribution.manifest.v2+json',
+    ))}
+    try:
+        connection.request('HEAD', path, headers=headers)
+        with connection.getresponse() as response:
+            challenge = response.getheader('WWW-Authenticate', '')
+            validate_challenge(response.status, challenge, host)
+        fields = dict(re.findall(r'\b(\w+)="([^"]*)"', challenge))
+        realm = parse.urlsplit(fields['realm'])
+        query = parse.parse_qsl(realm.query, keep_blank_values=True)
+        query.extend((key, fields[key]) for key in ('service', 'scope') if key in fields)
+        credentials = required('NEXUS_CI_USERNAME') + ':' + required('NEXUS_CI_PASSWORD')
+        basic = base64.b64encode(credentials.encode()).decode('ascii')
+        connection.request('GET', (realm.path or '/') + '?' + parse.urlencode(query),
+                           headers={'Authorization': 'Basic ' + basic})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise NexusError(f'Registry token request failed (HTTP {response.status}).')
+            data = json.loads(response.read())
+        token = data.get('token') or data.get('access_token')
+        if not token:
+            raise NexusError('Registry returned no authentication token.')
+        headers['Authorization'] = 'Bearer ' + token
+        connection.request('HEAD', path, headers=headers)
+        with connection.getresponse() as response:
+            digest = response.getheader('Docker-Content-Digest', '')
+            if response.status != 200 or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+                raise NexusError(f'Registry did not return a manifest digest for {reference} (HTTP {response.status}).')
+            return digest
+    finally:
+        connection.close()
+
+
+def push_digest(reference, config=None, loopback_connect_host=None):
+    result = docker(['push', reference], config)
+    digests = re.findall(r'\bdigest:\s*(sha256:[0-9a-f]{64})\b', result.stdout)
+    if digests:
+        return digests[-1]
+
+    # Podman's Docker API can complete the push without printing a digest.
+    return registry_digest(reference, loopback_connect_host)
 
 
 def read_manifest(path, host):
@@ -220,11 +282,7 @@ def publish(args):
         for item in entries:
             reference = item['repository'] + ':' + release_tag
             docker(['tag', item['service'] + ':' + source_tag, reference], publisher)
-            result = docker(['push', reference], publisher)
-            digests = re.findall(r'digest:\s*(sha256:[0-9a-f]{64})', result.stdout)
-            if not digests:
-                raise NexusError('Push returned no manifest digest for ' + item['service'])
-            item['digest'] = digests[-1]
+            item['digest'] = push_digest(reference, publisher)
             print('PUBLISHED ' + reference + '@' + item['digest'])
     # Save uploaded digests even if read-back verification fails, for safe retry/rollback.
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -241,6 +299,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('check-jars', help='Reject ambiguous backend Docker build inputs')
+    p = commands.add_parser('push-digest', help='Push a tagged image and print its registry digest')
+    p.add_argument('reference')
+    p.add_argument('--loopback-connect-host')
     p = commands.add_parser('tag', help='Generate version/commit/build tag')
     p.add_argument('--build', required=True)
     p = commands.add_parser('build', help='Build existing packaged application artifacts')
@@ -264,6 +325,8 @@ def main():
     try:
         if args.command == 'check-jars':
             check_jars()
+        elif args.command == 'push-digest':
+            print(push_digest(args.reference, loopback_connect_host=args.loopback_connect_host))
         elif args.command == 'tag':
             if not re.fullmatch(r'[0-9]+', args.build):
                 raise NexusError('Build identifier must be numeric.')

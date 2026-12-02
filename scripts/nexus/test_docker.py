@@ -237,6 +237,16 @@ class ImageTests(unittest.TestCase):
             docker.assert_not_called()
             self.assertEqual(path.read_text(), 'existing-evidence')
 
+    @patch('images.registry_digest', return_value=DIGEST)
+    @patch('images.docker', return_value=subprocess.CompletedProcess(
+        [], 0, 'Writing manifest to image destination'))
+    def test_push_reads_registry_digest_when_podman_omits_it(self, docker, digest):
+        reference = 'localhost:5443/buy02/discovery:release-1'
+
+        self.assertEqual(images.push_digest(reference, loopback_connect_host='nexus.buy02.test'), DIGEST)
+        docker.assert_called_once_with(['push', reference], None)
+        digest.assert_called_once_with(reference, 'nexus.buy02.test')
+
     def publish_with_fake_docker(self, folder, *, fail_push=False, fail_pull=False):
         configs = []
 

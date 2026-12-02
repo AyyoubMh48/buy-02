@@ -306,12 +306,8 @@ pipeline {
                                     repository="$NEXUS_DOCKER_REGISTRY/buy02/$service"
                                     image="$repository:g$commit-b$BUILD_NUMBER"
                                     docker tag "$service:$BUILD_NUMBER" "$image"
-                                    output=$(docker push "$image")
-                                    digest=$(printf '%s\\n' "$output" | awk '/digest: sha256:/ {print $3}')
-                                    if [ -z "$digest" ]; then
-                                        echo "Missing registry digest for $image" >&2
-                                        exit 1
-                                    fi
+                                    digest=$(python3 scripts/nexus/images.py push-digest \\
+                                        --loopback-connect-host nexus.buy02.test "$image")
                                     echo "Published $image@$digest" >&2
                                     printf '%s %s@%s\\n' "$service" "$repository" "$digest"
                                 done > "reports/nexus/release-$BUILD_NUMBER.images"
