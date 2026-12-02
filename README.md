@@ -4,7 +4,7 @@ Buy02 is a Spring Boot microservices and Angular marketplace: products/images,
 search and price sliders, shopping cart, Pay on Delivery, orders and customer/seller
 analytics.
 
-**On a new PC, follow steps 1–7 below in order.** Commands use **Bash on Linux**
+**On a new PC, follow steps 1–6 below in order.** Run commands in **Bash or Zsh on Linux**
 from the repository root. They configure the existing host-Docker Jenkins setup;
 you do not need Docker-in-Docker. Windows/macOS host setup is not covered here.
 
@@ -13,6 +13,7 @@ you do not need Docker-in-Docker. Windows/macOS host setup is not covered here.
 | Staging app built by Jenkins | **https://localhost:4300** |
 | Jenkins | **http://localhost:8085** |
 | SonarQube | **http://localhost:9000** |
+| Nexus | **http://localhost:8081** |
 | Optional local development app | https://localhost:4200 |
 
 Port 4300 is used for staging; the optional development app uses 4200.
@@ -25,6 +26,7 @@ application data are not included in a Git clone.
 For the Jenkins/staging path install:
 
 - Git, Docker Engine with Docker Compose v2, Python 3, OpenSSL, curl and `iproute2`.
+- A host JDK with `java` and `keytool` to generate the Nexus Java truststore.
 - A browser and a Cloudinary account with working image-upload credentials.
 - Internet access for Docker images, Jenkins plugins, Maven/npm dependencies and
   Cloudinary. Allow sufficient free RAM and disk for the builds and SonarQube.
@@ -32,8 +34,9 @@ For the Jenkins/staging path install:
 Use the [Docker Engine installation instructions](https://docs.docker.com/engine/install/)
 for your Linux distribution. Your normal user must be able to run Docker commands
 without `sudo`, using either rootless Docker or your configured Docker permissions.
-Jenkins contains Java 21, Node.js 24.20.0 and the build tools; host Java/npm are only
-needed for the optional development/testing commands later in this README.
+Jenkins contains Java 21, Node.js 24.20.0 and the build tools. Install the Java 21
+JDK on the host to generate the Nexus truststore. Host Node.js and npm are for
+local development.
 
 ```bash
 git --version
@@ -43,9 +46,11 @@ python3 --version
 openssl version
 curl --version
 ip -4 route
+java -version
+command -v keytool
 
-git clone https://github.com/AyyoubMh48/buy-02.git
-cd buy-02
+git clone https://github.com/anass-asbai/nexus.git
+cd nexus
 ```
 
 Prepare the Linux host for SonarQube's embedded Elasticsearch:
@@ -122,10 +127,14 @@ Use current private credentials, not values copied from old source history.
 Create the Jenkins administrator password using a hidden prompt:
 
 ```bash
-read -rsp 'Choose a Jenkins admin password: ' buy02_admin_password; echo
-printf '%s\n' "$buy02_admin_password" > jenkins-lab/jenkins-secrets/jenkins-admin-password
-unset buy02_admin_password
-chmod 600 jenkins-lab/jenkins-secrets/jenkins-admin-password
+bash -c '
+  umask 077
+  IFS= read -r -s -p "Choose a Jenkins admin password: " buy02_admin_password || exit 1
+  printf "\n"
+  [ -n "$buy02_admin_password" ] || exit 1
+  password_file=jenkins-lab/jenkins-secrets/jenkins-admin-password
+  printf "%s\n" "$buy02_admin_password" > "$password_file" && chmod 600 "$password_file"
+'
 ```
 
 This public repository needs no GitHub PAT. Leave `github-username` and `github-pat`
@@ -178,7 +187,7 @@ Zsh. Pressing Enter without a token leaves the existing file intact.
 
 ```bash
 bash -c '
-  read -r -s -p "SonarQube administrator User Token: " token || exit 1
+  IFS= read -r -s -p "SonarQube administrator User Token: " token || exit 1
   printf "\n"
   if [ -z "$token" ]; then
     echo "Enter a SonarQube administrator User Token." >&2
@@ -206,15 +215,33 @@ create seven tokens or delete SonarQube volumes. Its project keys are
 
 ## 5. Start Jenkins and verify its configuration
 
+Before starting Jenkins, complete [Nexus startup](#1-start-nexus),
+[repository provisioning](#2-set-up-maven-repositories), and
+[Docker registry trust](#trust-the-docker-registry-on-the-host). These steps
+create the `nexus-ci` password file and the Docker connector that Jenkins uses.
+
+Copy the Nexus public CA and Java truststore into the Jenkins secrets directory
+and point `first-pipeline` at the same repository you cloned. Change the GitHub
+owner and repository below if you cloned a different fork.
+
 ```bash
-bash scripts/run-jenkins-host.sh
+export NEXUS_TLS_DIR="$PWD/.local/nexus-tls"
+install -m 0600 "$NEXUS_TLS_DIR/ca.crt" jenkins-lab/jenkins-secrets/nexus-ca.crt
+install -m 0600 "$NEXUS_TLS_DIR/java-cacerts" jenkins-lab/jenkins-secrets/nexus-java-cacerts
+(umask 077; printf '%s\n' anass-asbai/nexus > jenkins-lab/jenkins-secrets/github-release-repository)
+test -s jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD && \
+  NEXUS_CI_NETWORK=true bash scripts/run-jenkins-host.sh
 ```
+
+If the password file check fails, finish Nexus provisioning before starting Jenkins.
 
 The launcher creates/reuses the Jenkins home and network, detects your Unix Docker
 socket and host IPv4 address, and starts Jenkins without privileged DinD. Its
 private host settings are saved in `.local/jenkins-host.env`. This Linux setup uses
 one local Docker daemon; run trusted team builds only. If automatic address
 selection is wrong, rerun with `JENKINS_TEST_HOST=<reachable-host-ip>`.
+Jenkins uses `https://nexus.buy02.test:8443` for Maven and `nexus.buy02.test:5443`
+for Docker with the `nexus-ci` credentials from provisioning.
 Compose may report the running SonarQube and PostgreSQL containers as orphans
 because Jenkins uses a separate Compose file in the same project. Keep those
 containers running for the quality gates.
@@ -242,14 +269,14 @@ to finish and rerun the launcher so Jenkins reloads its startup credentials.
 
 ## 6. Build and deploy the application
 
-Open **first-pipeline → Build Now → Console Output**. It checks out this repository's
-remote **main**, not local uncommitted files or a feature branch. No extra Jenkins
-credential entry is needed after the bootstrap and verification above.
+Open **first-pipeline → Build Now → Console Output**. It checks out remote **main**
+from the GitHub repository configured in step 5. Confirm the console shows the
+commit you intend to test.
 
-The run executes backend/frontend builds and tests, coverage, all seven Sonar
-analyses/gates, Docker image packaging, deployment and container health checks.
-Images use the Jenkins build number. A failing test/gate prevents later deployment.
-Use **Build Now** to deploy the application. Scheduled runs skip deployment.
+The run builds and tests the backend and frontend, checks seven SonarQube Quality
+Gates, publishes six Maven JAR/POM pairs and seven Docker images to Nexus, then
+deploys staging. A failing test or quality gate stops publishing. Scheduled runs
+skip publishing and deployment.
 
 When it finishes, check that **Deploy** succeeded, then open
 **https://localhost:4300**. The first visit may require
@@ -271,6 +298,8 @@ The frontend proxies `/api/**` to the gateway; services communicate through Eure
 and Kafka. Certificates and Mongo initialization scripts are copied into dedicated
 named volumes so paths inside Jenkins are not mistaken for host filesystem paths.
 
+To test publishing on code changes, also set up the [GitHub push trigger](#5-verify-jenkins-publishing).
+
 ## 7. Stop, restart and update
 
 Stop or resume the already deployed app without changing its images or data:
@@ -285,8 +314,8 @@ recover. Check health and the real catalog again. To deploy a reviewed code upda
 
 1. Merge its PR with green required checks and teammate approval.
 2. `git pull --ff-only` on main in the host checkout to update mounted Jenkins config.
-3. After active builds finish, rerun `bash scripts/run-jenkins-host.sh` if configuration
-   or secrets changed, then **first-pipeline → Build Now**.
+3. After active builds finish, rerun `NEXUS_CI_NETWORK=true bash scripts/run-jenkins-host.sh`
+   if configuration or secrets changed, then **first-pipeline → Build Now**.
 
 Keep secret files and Docker volumes between restarts. Changing a password in an
 environment file does not change the user already initialized in Mongo/PostgreSQL.
@@ -438,9 +467,10 @@ other people's passwords or using reset/delete-volume commands.
 
 ## Nexus setup and publishing
 
-Run these commands from the repository root. You need Docker with Compose v2,
-Python 3, OpenSSL and the JDK listed in the local development section. The six
-Spring Boot services already have Maven wrappers and build executable JARs.
+Run these commands from the repository root. For first-time Jenkins setup, finish
+the Nexus startup, repository provisioning and Docker trust below, then return to
+[step 5](#5-start-jenkins-and-verify-its-configuration). The manual publishing
+examples can be run separately to collect audit evidence.
 
 ### 1. Start Nexus
 
@@ -465,25 +495,29 @@ Use one `nexus-ci` account for all Maven and Docker CI/CD operations. Keep
 administrator credentials limited to setup, outside CI. The existing setup
 command creates `nexus-ci` when missing and preserves its password on reruns.
 
-Sign in at [Nexus](http://127.0.0.1:8081), accept the Sonatype EULA and complete
-initial setup with anonymous access disabled. For repository configuration,
-load your existing private administrator environment without printing values:
+On a fresh instance, read the temporary `admin` password in your private terminal.
 
 ```bash
-export NEXUS_MAVEN_ENV=/tmp/buy02-nexus-team.env
-set -a
-source "${NEXUS_MAVEN_ENV:?Set the path to your existing Nexus credential file}"
-set +a
-python3 scripts/nexus/manage.py provision
+docker compose -p nexus -f nexus/docker-compose.yml exec -T nexus cat /nexus-data/admin.password
 ```
 
-Review the repository plan, then apply and verify it. These commands configure
-repositories and the minimal `nexus-ci` account. Setup saves its generated
-password privately for Jenkins; see the [single-account setup](docs/NEXUS_MAVEN_RUNBOOK.md#credentials-and-authentication).
+Sign in at [Nexus](http://127.0.0.1:8081) as `admin`, set a new password, disable
+anonymous access and accept the Sonatype EULA. Then use the **new** password at
+the hidden prompt to configure both Maven and Docker. Provisioning saves the
+generated `nexus-ci` password in `jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD`.
 
 ```bash
-python3 scripts/nexus/manage.py provision --apply
-python3 scripts/nexus/manage.py verify-config
+export NEXUS_URL=http://127.0.0.1:8081
+bash -c '
+  set -e
+  export NEXUS_ADMIN_USERNAME=admin
+  IFS= read -r -s -p "Nexus administrator password: " NEXUS_ADMIN_PASSWORD
+  printf "\n"
+  [ -n "$NEXUS_ADMIN_PASSWORD" ] || exit 1
+  export NEXUS_ADMIN_PASSWORD
+  python3 scripts/nexus/manage.py provision --apply
+  python3 scripts/nexus/registry.py --verify
+'
 ```
 
 | Repository | Use |
@@ -492,31 +526,80 @@ python3 scripts/nexus/manage.py verify-config
 | `maven-snapshots` | Hosted snapshot JARs |
 | `maven-central` | Proxy and cache for Maven Central |
 | `maven-public` | Group endpoint for dependency and plugin resolution |
+| `docker-hosted` | Hosted Docker images |
+
+### Trust the Docker registry on the host
+
+Add `127.0.0.1 nexus.buy02.test` to the Docker host's `/etc/hosts` with `sudoedit`.
+Jenkins uses the same name through the Compose network. Install the public CA
+into the active Docker daemon's certificate directory. [Docker certificate documentation](https://docs.docker.com/engine/security/certificates/)
+
+For standard Linux Docker Engine, run the following command.
+
+```bash
+sudo install -D -m 0644 "$NEXUS_TLS_DIR/ca.crt" \
+  /etc/docker/certs.d/nexus.buy02.test:5443/ca.crt
+```
+
+For rootless Docker Engine, use the rootless daemon's configuration directory.
+
+```bash
+install -D -m 0644 "$NEXUS_TLS_DIR/ca.crt" \
+  "${XDG_CONFIG_HOME:-$HOME/.config}/docker/certs.d/nexus.buy02.test:5443/ca.crt"
+```
+
+For Docker CLI use from the host, also trust the public CA in your Linux system
+CA store. On Debian or Ubuntu use these commands. On other distributions, use
+the system CA installation command for your distribution.
+
+```bash
+sudo install -m 0644 "$NEXUS_TLS_DIR/ca.crt" /usr/local/share/ca-certificates/buy02-nexus.crt
+sudo update-ca-certificates
+curl --cacert "$NEXUS_TLS_DIR/ca.crt" -i https://nexus.buy02.test:5443/v2/
+```
+
+Expect `HTTP 401` and a `WWW-Authenticate: Bearer` header. Return to
+[step 5](#5-start-jenkins-and-verify-its-configuration) to start Jenkins.
 
 ### 3. Publish, retrieve and verify Maven artifacts
 
 On eligible main builds, Jenkins runs Maven's `deploy-file` goal after the
 SonarQube Quality Gates.
-For manual publishing, load the Buy02 application environment if needed for
-tests. `manage.py publish` builds and tests the services using
+`manage.py publish` builds and tests the services using
 `nexus/maven/settings.xml`. Use an empty local Maven cache to demonstrate
 dependency downloads through `maven-public`.
 
 ```bash
-unset NEXUS_ADMIN_USERNAME NEXUS_ADMIN_PASSWORD
+export NEXUS_URL=http://127.0.0.1:8081
 export NEXUS_CI_USERNAME=nexus-ci
 export NEXUS_CI_PASSWORD="$(cat jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD)"
-export NEXUS_MAVEN_CACHE="$(mktemp -d)"
-python3 scripts/nexus/manage.py publish product-service
-python3 scripts/nexus/manage.py verify-artifact product-service --local
-export NEXUS_MAVEN_CACHE="$(mktemp -d)"
-python3 scripts/nexus/manage.py resolve product-service --version 0.0.1-SNAPSHOT
-python3 scripts/nexus/manage.py cache
-unset NEXUS_MAVEN_CACHE
+(
+  set -ea
+  source jenkins-lab/jenkins-secrets/buy01-env
+  set +a
+  python3 scripts/nexus/manage.py publish product-service
+)
+NEXUS_MAVEN_CACHE="$(mktemp -d)" \
+  python3 scripts/nexus/manage.py resolve product-service --version 0.0.1-SNAPSHOT
 ```
 
-Check that the JAR and POM checksums match and the dependency is visible in
-`maven-central`. To demonstrate version retrieval, use a separate test checkout
+Publishing verifies the JAR and POM SHA-256 checksums. Run the cache check with
+both the `nexus-ci` variables above and the admin password to verify the stored
+asset in `maven-central`.
+
+```bash
+bash -c '
+  set -e
+  export NEXUS_ADMIN_USERNAME=admin
+  IFS= read -r -s -p "Nexus administrator password: " NEXUS_ADMIN_PASSWORD
+  printf "\n"
+  [ -n "$NEXUS_ADMIN_PASSWORD" ] || exit 1
+  export NEXUS_ADMIN_PASSWORD
+  python3 scripts/nexus/manage.py cache
+'
+```
+
+To demonstrate version retrieval, use a separate test checkout
 and two unused versions. Leave Discovery's Jenkins release version available
 for the CI demo. Replace the example versions below if they already exist.
 
@@ -533,37 +616,19 @@ unset NEXUS_MAVEN_CACHE
 
 ### 4. Publish and retrieve Docker images
 
-Use the same `nexus-ci` account for Docker as for Maven. Load its existing
-private password file; do not generate separate reader/publisher credentials.
+After provisioning and configuring Docker trust, use `nexus-ci` to build and
+test the six Maven JARs, then push and pull the Docker images. Run these commands
+from your main checkout and use a unique tag for each run.
 
 ```bash
+export NEXUS_TLS_DIR="$PWD/.local/nexus-tls"
+export NEXUS_URL=http://127.0.0.1:8081
 export NEXUS_CI_USERNAME=nexus-ci
 export NEXUS_CI_PASSWORD="$(cat jenkins-lab/jenkins-secrets/NEXUS_CI_PASSWORD)"
-python3 scripts/nexus/registry.py
-```
-
-Review and apply the plan. The TLS proxy can return HTTP 502 on port 5443 until
-this creates the internal Nexus Docker connector. Afterward, an unauthenticated
-request to `/v2/` should return HTTP 401 with a Bearer challenge.
-
-```bash
-python3 scripts/nexus/registry.py --apply
-python3 scripts/nexus/registry.py --verify
-curl --cacert "$NEXUS_TLS_DIR/ca.crt" -i https://localhost:5443/v2/
-```
-
-Configure certificate trust for the Docker CLI and daemon before logging in.
-See the [TLS setup](docs/NEXUS_DOCKER_CI_RUNBOOK.md#3-configure-dns-and-certificate-trust).
-
-From the original checkout, build the six Maven JARs using your Buy02
-application environment, then push and pull the Docker images. Use a unique tag
-and manifest filename per run so that services can keep independent Maven versions.
-
-```bash
-export NEXUS_DOCKER_REGISTRY=localhost:5443
+export NEXUS_DOCKER_REGISTRY=nexus.buy02.test:5443
 export NEXUS_CA_BUNDLE="$NEXUS_TLS_DIR/ca.crt"
 (
-  set -a
+  set -ea
   source jenkins-lab/jenkins-secrets/buy01-env
   set +a
   python3 scripts/nexus/manage.py build all
@@ -581,27 +646,18 @@ release, pass its saved manifest to the same `pull` command.
 
 ### 5. Verify Jenkins publishing
 
-Configure the registry hostname, certificates and credentials in Jenkins, then
-start it with the Nexus network enabled.
-See the [Jenkins setup](docs/NEXUS_DOCKER_CI_RUNBOOK.md#5-connect-jenkins-and-configure-credentials).
+After your first successful **Build Now** run, configure a webhook to test
+automatic publishing. Under **Settings → Webhooks → Add webhook** in the GitHub
+repository configured in step 5, set the payload URL to your Jenkins HTTPS address
+plus `/github-webhook/`, choose `application/json`, and select push events. Use an
+HTTPS endpoint that GitHub can reach and that forwards the webhook path to Jenkins
+on port 8085. Jenkins already enables the GitHub push trigger for `first-pipeline`.
+[GitHub webhook setup](https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks) · [Jenkins GitHub plugin](https://plugins.jenkins.io/github/)
 
-If Jenkins uses the local rootless Docker socket and Nexus is published on
-port `5443` on that same host, you can use the host daemon's loopback registry
-without editing `/etc/hosts`. Leave the Maven endpoint on the Compose network.
-
-```bash
-(umask 077; printf '%s\n' localhost:5443 > jenkins-lab/jenkins-secrets/NEXUS_CI_REGISTRY)
-```
-
-```bash
-NEXUS_CI_NETWORK=true bash scripts/run-jenkins-host.sh
-docker restart jenkins
-```
-
-Check that a regular push to `main` triggers Jenkins. In the build log, verify
-that tests and quality gates pass before publishing. Confirm that Nexus contains
-the Maven JARs and all seven Docker images, including the frontend, and that
-Jenkins archives the release manifest. Check that staging becomes healthy.
+After a normal push or merge to `main`, check GitHub's **Recent Deliveries** for
+a successful delivery and Jenkins for a new build of that commit. Verify the
+tests, quality gates, Maven and Docker publishing stages, archived image digest
+manifest and staging deployment. Save the relevant console output for the audit.
 
 ### 6. View the audit evidence
 

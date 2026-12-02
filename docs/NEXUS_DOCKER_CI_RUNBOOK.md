@@ -82,9 +82,9 @@ Authentication remains required for normal publishing and downloading.
 
 For CLI-only local testing use `localhost:5443`. The Jenkins host-socket profile
 can also use that endpoint when the same local rootless Docker daemon runs
-Nexus. Set `NEXUS_CI_REGISTRY` as shown in the
-[README](../README.md#5-verify-jenkins-publishing). Docker login, push and pull use
-the host daemon, while Jenkins still reaches Maven over the Compose network.
+Nexus. Put `localhost:5443` in `jenkins-lab/jenkins-secrets/NEXUS_CI_REGISTRY` and
+rerun the Jenkins launcher. Docker login, push and pull use the host daemon,
+while Jenkins reaches Maven over the Compose network.
 The daemon treats loopback registries as insecure by default, so use the
 loopback endpoint only for the local lab and check the TLS endpoint with the
 local CA.
