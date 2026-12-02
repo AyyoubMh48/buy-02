@@ -17,8 +17,10 @@ class ConfigurationTests(unittest.TestCase):
             secrets = root / 'secrets'
             secrets.mkdir()
             for name in ('github-username', 'github-pat', 'jenkins-admin-password', 'buy01-env',
-                         'gateway-keystore.p12', 'gateway-keystore.crt', 'gateway-keystore.key'):
+                         'gateway-keystore.p12', 'gateway-keystore.crt', 'gateway-keystore.key',
+                         'nexus-java-cacerts', 'nexus-ca.crt'):
                 (secrets / name).write_text('fixture')
+            (secrets / 'NEXUS_CI_PASSWORD').write_text('fixture')
             for component, service in bootstrap.COMPONENTS.items():
                 (secrets / f'sonar-{component}-token').write_text('fixture-' + component)
                 (secrets / f'sonar-{component}-project-key').write_text('buy01-' + service)
@@ -29,10 +31,15 @@ class ConfigurationTests(unittest.TestCase):
             entrypoint = (ROOT / 'docker-entrypoint.sh').read_text()
             output = root / 'base.yaml'
             entrypoint = entrypoint.replace('/tmp/jenkins-public.', str(root / 'public.')).replace('/run/secrets', str(secrets)).replace('/casc/jenkins.yaml', str(ROOT / 'jcasc/jenkins.yaml')).replace('/tmp/jenkins-base.yaml', str(output))
+            entrypoint = entrypoint.replace('/tmp/nexus-java-cacerts.', str(root / 'truststore.'))
+            entrypoint = entrypoint.replace('/tmp/nexus-ca.', str(root / 'nexus-ca.'))
+            entrypoint = entrypoint.replace('/tmp/jenkins-no-nexus.', str(root / 'no-nexus.'))
             # Replace only OS handoff tools in a private PATH, never start a controller.
             tools = root / 'bin'
             tools.mkdir()
             (tools / 'chown').write_text('#!/bin/sh\nexit 0\n')
+            (tools / 'install').write_text('#!/bin/sh\nif [ "$#" -eq 8 ]; then shift 6; cp "$@"; fi\n')
+            (tools / 'update-ca-certificates').write_text('#!/bin/sh\nexit 0\n')
             (tools / 'su').write_text('#!/usr/bin/env python3\nimport os,json\nprint(json.dumps({k:v for k,v in os.environ.items() if k.startswith("SONAR_") or k=="CASC_JENKINS_CONFIG"}))\n')
             for path in tools.iterdir():
                 path.chmod(0o700)
@@ -66,26 +73,52 @@ class ConfigurationTests(unittest.TestCase):
         config = (ROOT / 'jcasc/jenkins.yaml').read_text()
         pipeline = (ROOT.parent / 'Jenkinsfile').read_text()
         verifier = (ROOT / 'sonar-init/verify-jenkins.js').read_text()
+        backend = re.search(r'^def backendServices = \[(.+)\]$', pipeline, re.M).group(1)
+        services = re.findall(r"'([^']+)'", backend) + ['frontend']
+        self.assertEqual(set(services), set(bootstrap.COMPONENTS.values()))
+        self.assertIn("def services = backendServices + ['frontend']", pipeline)
+        self.assertIn('for (service in services)', pipeline)
+        self.assertIn("def name = service.replace('-service', '')", pipeline)
+        self.assertIn('def credential = "sonar-${name}-token"', pipeline)
+        self.assertIn('env.getProperty("SONAR_${name.toUpperCase()}_PROJECT_KEY")', pipeline)
         for component, service in bootstrap.COMPONENTS.items():
             with self.subTest(component=component):
                 self.assertIn(f'id: "sonar-{component}-token"', config)
                 self.assertIn('${SONAR_' + component.upper() + '_TOKEN}', config)
                 self.assertIn('${SONAR_' + component.upper() + '_PROJECT_KEY}', config)
-                self.assertRegex(pipeline, re.escape(f"['{service}', '{component}', 'buy01-{service}']"))
+                self.assertEqual(service.removesuffix('-service'), component)
                 self.assertIn("'" + component + "'", verifier)
         self.assertIn('waitForQualityGate(credentialsId: credential, abortPipeline: true)', pipeline)
-        self.assertIn('throw failure', pipeline)
+        self.assertIn("if (gate.status != 'OK')", pipeline)
+        self.assertIn('error("SonarQube quality gate failed for ${service}: ${gate.status}")', pipeline)
 
     def test_order_build_deploy_coverage_and_archive_paths_are_preserved(self):
         pipeline = (ROOT.parent / 'Jenkinsfile').read_text()
-        self.assertIn("dir('order-service')", pipeline)
-        self.assertIn('media-service order-service gateway discovery;', pipeline)
-        self.assertIn('docker image inspect order-service:${BUILD_NUMBER}', pipeline)
-        self.assertIn('ps --all --quiet "$SERVICE"', pipeline)
-        self.assertIn('check_container "$CONTAINER_ID" || return 1', pipeline)
-        self.assertIn('media-mongodb user-mongodb order-mongodb', pipeline)
-        self.assertIn('media-service order-service gateway frontend; do', pipeline)
-        self.assertIn("'**/target/site/jacoco/**, frontend/coverage/frontend/**'", pipeline)
+        self.assertIn("'order-service'", pipeline.splitlines()[0])
+        for component, service in bootstrap.COMPONENTS.items():
+            if service == 'frontend':
+                continue
+            stage = re.search(r"stage\('" + component.title() + r" Service Tests'\)(.*?)(?=\n        stage\(|\Z)", pipeline, re.S)
+            if component in ('gateway', 'discovery'):
+                stage = re.search(r"stage\('" + component.title() + r" Tests'\)(.*?)(?=\n        stage\(|\Z)", pipeline, re.S)
+            self.assertIsNotNone(stage, f'Missing separate test stage for {service}')
+            self.assertIn(f"dir('{service}')", stage.group(1))
+            self.assertIn('bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test', stage.group(1))
+        package = pipeline.split("stage('Package Backend')", 1)[1].split("stage('Check Backend Artifacts')", 1)[0]
+        self.assertEqual(package.count('bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'), 6)
+        self.assertIn("sh 'CI=true npm run test:coverage'", pipeline)
+        self.assertIn('for service in $APP_SERVICES;', pipeline)
+        self.assertIn('docker build --load -t "$service:$BUILD_NUMBER" "$service"', pipeline)
+        self.assertIn('docker pull "$image" ||', pipeline)
+        self.assertIn('pull_images "$previous" "$previous_manifest" ||', pipeline)
+        self.assertIn('up -d --pull never --wait --wait-timeout 300', pipeline)
+        self.assertIn('if ! deploy "$previous";', pipeline)
+        self.assertIn('Rollback manifest missing for build $previous', pipeline)
+        helper = (ROOT.parent / 'scripts/nexus/images.py').read_text()
+        self.assertIn("'ps', '--all', '--quiet'", helper)
+        self.assertIn("'media-mongodb', 'user-mongodb', 'order-mongodb'", helper)
+        self.assertIn('**/target/site/jacoco/**, frontend/coverage/frontend/**', pipeline)
+        self.assertIn('**/target/surefire-reports/*.xml', pipeline)
         workflow = (ROOT.parent / '.github/workflows/quality.yml').read_text()
         self.assertIn('media-service order-service gateway discovery;', workflow)
         self.assertIn('test -s "$service/target/site/jacoco/jacoco.xml"', workflow)
@@ -103,6 +136,13 @@ class ConfigurationTests(unittest.TestCase):
                     self.assertIn('${SONAR_ORDER_TOKEN}', selected)
                 else:
                     self.assertNotIn('${SONAR_', selected)
+
+    def test_missing_nexus_password_omits_only_account_binding(self):
+        _, selected = self.run_entrypoint('NEXUS_CI_PASSWORD')
+        self.assertNotIn('nexus-ci', selected)
+        self.assertIn('nexus-url', selected)
+        self.assertIn('nexus-java-truststore', selected)
+        self.assertIn('sonar-order-token', selected)
 
 class PullRequestValidationTests(unittest.TestCase):
     def run_validator(self, metadata, number='26'):

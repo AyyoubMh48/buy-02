@@ -1,21 +1,32 @@
+def backendServices = ['discovery', 'gateway', 'user-service', 'product-service', 'media-service', 'order-service']
+def services = backendServices + ['frontend']
+
 pipeline {
     agent any
+
     options {
-        // Prevent two deployments from running at the same time
         disableConcurrentBuilds()
     }
+
     triggers {
-        // Triggers the build instantly when GitHub sends a webhook push event
         githubPush()
         cron('H H(1-4) * * *')
     }
+
     environment {
         BRANCH_NAME = "${env.GIT_BRANCH ? env.GIT_BRANCH.replace('origin/', '') : 'main'}"
+        BACKEND_SERVICES = "${backendServices.join(' ')}"
+        APP_SERVICES = "${services.join(' ')}"
+        MAVEN_SETTINGS = "${env.WORKSPACE}/nexus/maven/settings.xml"
+        NEXUS_URL = credentials('nexus-url')
+        NEXUS_CI = credentials('nexus-ci')
+        NEXUS_CI_USERNAME = "${NEXUS_CI_USR}"
+        NEXUS_CI_PASSWORD = "${NEXUS_CI_PSW}"
+        NEXUS_JAVA_TRUSTSTORE = credentials('nexus-java-truststore')
+        JAVA_TOOL_OPTIONS = "-Djavax.net.ssl.trustStore=\"${NEXUS_JAVA_TRUSTSTORE}\" -Djavax.net.ssl.trustStorePassword=changeit"
     }
+
     stages {
-        // ========================================
-        // 1. Docker Environment Check
-        // ========================================
         stage('Docker Check') {
             steps {
                 sh 'docker version'
@@ -28,7 +39,7 @@ pipeline {
         stage('Product Service Tests') {
             steps {
                 dir('product-service') {
-                    sh 'bash ./mvnw -B clean test'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
                 }
             }
         }
@@ -36,7 +47,7 @@ pipeline {
         stage('User Service Tests') {
             steps {
                 dir('user-service') {
-                    sh 'bash ./mvnw -B clean test'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
                 }
             }
         }
@@ -44,7 +55,7 @@ pipeline {
         stage('Media Service Tests') {
             steps {
                 dir('media-service') {
-                    sh 'bash ./mvnw -B clean test'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
                 }
             }
         }
@@ -52,7 +63,7 @@ pipeline {
         stage('Order Service Tests') {
             steps {
                 dir('order-service') {
-                    sh 'bash ./mvnw -B clean test'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
                 }
             }
         }
@@ -71,7 +82,7 @@ pipeline {
                             set -a
                             . "$ENV_FILE"
                             set +a
-                            bash ./mvnw -B clean test
+                            bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test
                         '''
                     }
                 }
@@ -81,7 +92,7 @@ pipeline {
         stage('Discovery Tests') {
             steps {
                 dir('discovery') {
-                    sh 'bash ./mvnw -B clean test'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B clean test'
                 }
             }
         }
@@ -102,16 +113,16 @@ pipeline {
         stage('Package Backend') {
             steps {
                 dir('product-service') {
-                    sh 'bash ./mvnw -B verify -DskipTests'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
                 }
                 dir('user-service') {
-                    sh 'bash ./mvnw -B verify -DskipTests'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
                 }
                 dir('media-service') {
-                    sh 'bash ./mvnw -B verify -DskipTests'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
                 }
                 dir('order-service') {
-                    sh 'bash ./mvnw -B verify -DskipTests'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
                 }
                 withCredentials([file(credentialsId: 'buy01-env', variable: 'ENV_FILE')]) {
                     dir('gateway') {
@@ -120,12 +131,12 @@ pipeline {
                             set -a
                             . "$ENV_FILE"
                             set +a
-                            bash ./mvnw -B verify -DskipTests
+                            bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests
                         '''
                     }
                 }
                 dir('discovery') {
-                    sh 'bash ./mvnw -B verify -DskipTests'
+                    sh 'bash ./mvnw -s "$WORKSPACE/nexus/maven/settings.xml" -B verify -DskipTests'
                 }
             }
         }
@@ -135,20 +146,7 @@ pipeline {
         // ========================================
         stage('Check Backend Artifacts') {
             steps {
-                sh '''
-                    echo "=== Product Service ==="
-                    ls -lh product-service/target/*.jar
-                    echo "=== User Service ==="
-                    ls -lh user-service/target/*.jar
-                    echo "=== Media Service ==="
-                    ls -lh media-service/target/*.jar
-                    echo "=== Order Service ==="
-                    ls -lh order-service/target/*.jar
-                    echo "=== Gateway ==="
-                    ls -lh gateway/target/*.jar
-                    echo "=== Discovery ==="
-                    ls -lh discovery/target/*.jar
-                '''
+                sh 'python3 scripts/nexus/images.py check-jars'
             }
         }
 
@@ -164,76 +162,42 @@ pipeline {
             }
         }
 
-        // ========================================
-        // 6. SonarQube Analysis and Quality Gates
-        // ========================================
-        stage('Coverage') {
-            steps {
-                sh '''
-                    for component in product-service user-service media-service order-service gateway discovery; do
-                        test -s "$component/target/site/jacoco/jacoco.xml"
-                    done
-                    test -s frontend/coverage/frontend/lcov.info
-                '''
-            }
-        }
-        stage('SonarQube analyses and Quality Gates') {
+        stage('SonarQube') {
             steps {
                 script {
                     if (env.BRANCH_NAME != 'main') {
                         error('Community Build analysis is restricted to main')
                     }
-                    def components = [
-                        ['product-service', 'product', 'buy01-product-service'],
-                        ['user-service', 'user', 'buy01-user-service'],
-                        ['media-service', 'media', 'buy01-media-service'],
-                        ['order-service', 'order', 'buy01-order-service'],
-                        ['gateway', 'gateway', 'buy01-gateway'],
-                        ['discovery', 'discovery', 'buy01-discovery'],
-                        ['frontend', 'frontend', 'buy01-frontend']
-                    ]
-                    // Consume each CE task before submitting the next analysis.
-                    for (component in components) {
-                        def credential = "sonar-${component[1]}-token"
-                        def projectKey = env.getProperty("SONAR_${component[1].toUpperCase()}_PROJECT_KEY")
+
+                    for (service in services) {
+                        def name = service.replace('-service', '')
+                        def credential = "sonar-${name}-token"
+                        def projectKey = env.getProperty("SONAR_${name.toUpperCase()}_PROJECT_KEY")
                         if (!projectKey?.trim()) {
-                            error("Missing exact SonarQube project key for ${component[1]}; run sonar-init and restart Jenkins")
+                            error("Missing SonarQube project key for ${service}; run sonar-init and restart Jenkins")
                         }
-                        dir(component[0]) {
+
+                        dir(service) {
                             withSonarQubeEnv(installationName: 'SonarQube', credentialsId: credential) {
                                 withCredentials([string(credentialsId: credential, variable: 'SONAR_TOKEN')]) {
                                     withEnv(["SONAR_PROJECT_KEY=${projectKey}"]) {
-                                        if (component[0] == 'frontend') {
-                                            sh '''
-                                                set +x
-                                                test -s coverage/frontend/lcov.info
-                                                sonar-scanner -Dsonar.projectKey="$SONAR_PROJECT_KEY"
-                                            '''
+                                        if (service == 'frontend') {
+                                            sh 'sonar-scanner -Dsonar.projectKey="$SONAR_PROJECT_KEY"'
                                         } else {
                                             sh '''
-                                                set +x
-                                                test -s target/site/jacoco/jacoco.xml
-                                                bash ./mvnw -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar \\
-                                                  -Dsonar.projectKey="$SONAR_PROJECT_KEY" \\
-                                                  -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
+                                                bash ./mvnw -s "$MAVEN_SETTINGS" -B \\
+                                                    org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar \\
+                                                    -Dsonar.projectKey="$SONAR_PROJECT_KEY" \\
+                                                    -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
                                             '''
                                         }
                                     }
                                 }
                             }
                             timeout(time: 10, unit: 'MINUTES') {
-                                try {
-                                    def gate = waitForQualityGate(credentialsId: credential, abortPipeline: true)
-                                    if (gate.status != 'OK') {
-                                        error("Quality Gate failed for ${projectKey}: ${gate.status}")
-                                    }
-                                } catch (Exception failure) {
-                                    withCredentials([string(credentialsId: credential, variable: 'SONAR_TOKEN')]) {
-                                        withEnv(["SONAR_PROJECT_KEY=${projectKey}", 'SONAR_HOST_URL=http://sonarqube:9000']) {
-                                            sh(script: 'set +x; node ../jenkins-lab/sonar-init/quality-gate.js', returnStatus: true)
-                                        }
-                                    }
-                                    throw failure
+                                def gate = waitForQualityGate(credentialsId: credential, abortPipeline: true)
+                                if (gate.status != 'OK') {
+                                    error("SonarQube quality gate failed for ${service}: ${gate.status}")
                                 }
                             }
                         }
@@ -241,456 +205,252 @@ pipeline {
                 }
             }
         }
-        // Image builds start only after all Quality Gates pass.
-        stage('Build Product Image') {
+
+        stage('Publish Maven Artifacts to Nexus') {
+            when {
+                expression {
+                    env.BRANCH_NAME == 'main' && !env.CHANGE_ID &&
+                        !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause')
+                }
+            }
             steps {
-                dir('product-service') {
-                    sh '''
-                        docker build --load \\
-                            -t product-service:${BUILD_NUMBER} \\
-                            .
-                    '''
+                withCredentials([
+                    usernamePassword(credentialsId: 'nexus-ci', usernameVariable: 'NEXUS_CI_USERNAME', passwordVariable: 'NEXUS_CI_PASSWORD')
+                ]) {
+                    sh(script: '''
+                        set +x
+                        set -eu
+                        publish_plan=$(python3 - <<'PY'
+                        from pathlib import Path
+                        from xml.etree import ElementTree as ET
+
+                        ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+                        services = ('discovery', 'gateway', 'user-service', 'product-service',
+                                    'media-service', 'order-service')
+                        for service in services:
+                            pom = Path(service) / 'pom.xml'
+                            project = ET.parse(pom).getroot()
+                            group, artifact, version = (
+                                project.findtext('m:' + key, default='', namespaces=ns).strip()
+                                for key in ('groupId', 'artifactId', 'version')
+                            )
+                            if not all((group, artifact, version)):
+                                raise SystemExit(f'Missing Maven coordinates: {pom}')
+                            jar = Path(service) / 'target' / f'{artifact}-{version}.jar'
+                            if not jar.is_file() or jar.stat().st_size == 0:
+                                raise SystemExit(f'Missing or empty packaged JAR: {jar}')
+                            snapshot = version.endswith('-SNAPSHOT')
+                            repository = 'maven-snapshots' if snapshot else 'maven-releases'
+                            server = 'nexus-snapshots' if snapshot else 'nexus-releases'
+                            print(service, group, artifact, version, repository, server)
+                        PY
+                        )
+                        export NEXUS_URL="${NEXUS_URL%/}"
+                        while read -r service group artifact version repository server; do
+                            jar="$WORKSPACE/$service/target/$artifact-$version.jar"
+                            pom="$WORKSPACE/$service/pom.xml"
+                            (
+                                cd "$service"
+                                bash ./mvnw -s "$MAVEN_SETTINGS" -B -ntp \\
+                                    org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \\
+                                    -DrepositoryId="$server" -Durl="$NEXUS_URL/repository/$repository/" \\
+                                    -DgroupId="$group" -DartifactId="$artifact" -Dversion="$version" \\
+                                    -Dpackaging=jar -Dfile="$jar" -DpomFile="$pom" -DgeneratePom=false
+                            )
+                        done <<PLAN
+                        $publish_plan
+                        PLAN
+                    '''.stripIndent(24))
                 }
             }
         }
 
-        stage('Build User Image') {
-            steps {
-                dir('user-service') {
-                    sh '''
-                        docker build --load \\
-                            -t user-service:${BUILD_NUMBER} \\
-                            .
-                    '''
-                }
-            }
-        }
-
-        stage('Build Media Image') {
-            steps {
-                dir('media-service') {
-                    sh '''
-                        docker build --load \\
-                            -t media-service:${BUILD_NUMBER} \\
-                            .
-                    '''
-                }
-            }
-        }
-
-        stage('Build Order Image') {
-            steps {
-                dir('order-service') {
-                    sh '''
-                        docker build --load \\
-                            -t order-service:${BUILD_NUMBER} \\
-                            .
-                    '''
-                }
-            }
-        }
-
-        stage('Build Gateway Image') {
-            steps {
-                dir('gateway') {
-                    sh '''
-                        docker build --load \\
-                            -t gateway:${BUILD_NUMBER} \\
-                            .
-                    '''
-                }
-            }
-        }
-
-        stage('Build Discovery Image') {
-            steps {
-                dir('discovery') {
-                    sh '''
-                        docker build --load \\
-                            -t discovery:${BUILD_NUMBER} \\
-                            .
-                    '''
-                }
-            }
-        }
-
-        stage('Build Frontend Image') {
-            steps {
-                dir('frontend') {
-                    sh '''
-                        docker build --load \\
-                            -t frontend:${BUILD_NUMBER} \\
-                            .
-                    '''
-                }
-            }
-        }
-
-        // ========================================
-        // 7. Check Complete Release
-        // ========================================
-        stage('Check Docker Images') {
+        stage('Build Images') {
             steps {
                 sh '''
-                    echo "================================"
-                    echo "Release #${BUILD_NUMBER}"
-                    echo "================================"
-                    docker image inspect product-service:${BUILD_NUMBER} > /dev/null
-                    docker image inspect user-service:${BUILD_NUMBER} > /dev/null
-                    docker image inspect media-service:${BUILD_NUMBER} > /dev/null
-                    docker image inspect order-service:${BUILD_NUMBER} > /dev/null
-                    docker image inspect gateway:${BUILD_NUMBER} > /dev/null
-                    docker image inspect discovery:${BUILD_NUMBER} > /dev/null
-                    docker image inspect frontend:${BUILD_NUMBER} > /dev/null
-                    echo "All Docker images exist:"
-                    echo "product-service:${BUILD_NUMBER}"
-                    echo "user-service:${BUILD_NUMBER}"
-                    echo "media-service:${BUILD_NUMBER}"
-                    echo "order-service:${BUILD_NUMBER}"
-                    echo "gateway:${BUILD_NUMBER}"
-                    echo "discovery:${BUILD_NUMBER}"
-                    echo "frontend:${BUILD_NUMBER}"
+                    set -eu
+                    for service in $APP_SERVICES; do
+                        docker build --load -t "$service:$BUILD_NUMBER" "$service"
+                    done
                 '''
             }
         }
 
-        // ========================================
-        // 8. Prepare TLS Certificates
-        // ========================================
-        stage('Prepare Deployment Files') {
+        stage('Release') {
             when {
-                expression { env.BRANCH_NAME == 'main' && !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause') }
-            }
-            steps {
-                withCredentials([
-                    file(
-                        credentialsId: 'gateway-p12',
-                        variable: 'P12_FILE'
-                    ),
-                    file(
-                        credentialsId: 'gateway-crt',
-                        variable: 'CRT_FILE'
-                    ),
-                    file(
-                        credentialsId: 'gateway-key',
-                        variable: 'KEY_FILE'
-                    )
-                ]) {
-                    sh '''
-                        set +x
-                        CERT_DIR="/var/jenkins_home/deploy-secrets/${DEPLOY_PROJECT:-buy01}/certs"
-                        mkdir -p "$CERT_DIR"
-                        cp "$P12_FILE" \\
-                           "$CERT_DIR/gateway-keystore.p12"
-                        cp "$CRT_FILE" \\
-                           "$CERT_DIR/gateway-keystore.crt"
-                        cp "$KEY_FILE" \\
-                           "$CERT_DIR/gateway-keystore.key"
-                        chmod 600 \\
-                            "$CERT_DIR/gateway-keystore.p12"
-                        chmod 644 \\
-                            "$CERT_DIR/gateway-keystore.crt"
-                        chmod 600 \\
-                            "$CERT_DIR/gateway-keystore.key"
-                        if [ -n "${DEPLOY_CERT_VOLUME:-}" ]; then
-                            docker volume create "$DEPLOY_CERT_VOLUME" > /dev/null
-                            tar -C "$CERT_DIR" -cf - gateway-keystore.p12 gateway-keystore.crt gateway-keystore.key |
-                                docker run --rm -i --network none --entrypoint tar \\
-                                    -v "$DEPLOY_CERT_VOLUME:/certs" nginx:alpine \\
-                                    --no-same-owner -xf - -C /certs
-                        fi
-                        if [ -n "${DEPLOY_MONGO_INIT_VOLUME:-}" ]; then
-                            docker volume create "$DEPLOY_MONGO_INIT_VOLUME" > /dev/null
-                            tar -C docker/mongo -cf - init-mongo.js |
-                                docker run --rm -i --network none --entrypoint tar \\
-                                    -v "$DEPLOY_MONGO_INIT_VOLUME:/init" nginx:alpine \\
-                                    --no-same-owner -xf - -C /init
-                        fi
-                        echo "Deployment certificates and database initialization prepared."
-                    '''
+                expression {
+                    env.BRANCH_NAME == 'main' && !env.CHANGE_ID &&
+                        !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause')
                 }
             }
-        }
 
-        // ========================================
-        // 9. Validate Docker Compose
-        // ========================================
-        stage('Validate Compose') {
-            when {
-                expression { env.BRANCH_NAME == 'main' && !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause') }
-            }
-            steps {
-                withCredentials([
-                    file(
-                        credentialsId: 'buy01-env',
-                        variable: 'ENV_FILE'
-                    )
-                ]) {
-                    sh '''
-                        set +x
-                        APP_IMAGE_TAG=${BUILD_NUMBER} \\
-                        docker compose \\
-                            -p "${DEPLOY_PROJECT:-buy01}" \\
-                            --env-file "$ENV_FILE" \\
-                            config > /dev/null
-                        node jenkins-lab/check-deploy-env.mjs "$ENV_FILE"
-                        echo "Docker Compose configuration is valid."
-                    '''
-                }
-            }
-        }
+            stages {
+                stage('Publish Images') {
+                    steps {
+                        withCredentials([
+                            string(credentialsId: 'nexus-docker-registry', variable: 'NEXUS_DOCKER_REGISTRY'),
+                            usernamePassword(credentialsId: 'nexus-ci', usernameVariable: 'NEXUS_CI_USERNAME', passwordVariable: 'NEXUS_CI_PASSWORD')
+                        ]) {
+                            sh '''
+                                set +x
+                                set -eu
+                                DOCKER_CONFIG=$(mktemp -d)
+                                export DOCKER_CONFIG
+                                trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                                printf '%s\\n' "$NEXUS_CI_PASSWORD" |
+                                    docker login --username "$NEXUS_CI_USERNAME" --password-stdin "$NEXUS_DOCKER_REGISTRY"
 
-        // ========================================
-        // 10. Automatic Deployment
-        // ========================================
-        stage('Deploy') {
-            when {
-                expression { env.BRANCH_NAME == 'main' && !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause') }
-            }
-            steps {
-                withCredentials([
-                    file(
-                        credentialsId: 'buy01-env',
-                        variable: 'ENV_FILE'
-                    )
-                ]) {
-                    sh '''
-                        set +x
-                        echo "================================"
-                        echo "Deploying release #${BUILD_NUMBER}"
-                        echo "================================"
-                        APP_IMAGE_TAG=${BUILD_NUMBER} \\
-                        docker compose \\
-                            -p "${DEPLOY_PROJECT:-buy01}" \\
-                            --env-file "$ENV_FILE" \\
-                            up -d
-                        echo "Release #${BUILD_NUMBER} containers started."
-                    '''
-                }
-            }
-        }
-
-        // ========================================
-        // 11. Health Check + Automatic Rollback
-        // ========================================
-        stage('Post-Deployment Health Check') {
-            when {
-                expression { env.BRANCH_NAME == 'main' && !currentBuild.getBuildCauses('hudson.triggers.TimerTrigger$TimerTriggerCause') }
-            }
-            steps {
-                withCredentials([
-                    file(
-                        credentialsId: 'buy01-env',
-                        variable: 'ENV_FILE'
-                    )
-                ]) {
-                    sh '''
-                        set +x
-                        MAX_ATTEMPTS=18
-                        SLEEP_SECONDS=5
-                        RELEASE_FILE="/var/jenkins_home/deploy-secrets/${DEPLOY_PROJECT:-buy01}/last-successful-release"
-                        # ==================================
-                        # Check one container
-                        # ==================================
-                        check_container() {
-                            CONTAINER="$1"
-                            echo ""
-                            echo "--------------------------------"
-                            echo "Checking $CONTAINER"
-                            echo "--------------------------------"
-                            for i in $(seq 1 $MAX_ATTEMPTS); do
-                                STATE=$(docker inspect \\
-                                    --format='{{.State.Status}}' \\
-                                    "$CONTAINER" \\
-                                    2>/dev/null || echo "missing")
-                                HEALTH=$(docker inspect \\
-                                    --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' \\
-                                    "$CONTAINER" \\
-                                    2>/dev/null || echo "missing")
-                                echo "Attempt $i/$MAX_ATTEMPTS -> state=$STATE health=$HEALTH"
-                                # Container crashed
-                                if [ "$STATE" = "exited" ] || \\
-                                   [ "$STATE" = "dead" ] || \\
-                                   [ "$STATE" = "missing" ]; then
-                                    echo "ERROR: $CONTAINER stopped unexpectedly."
-                                    return 1
-                                fi
-                                # Docker healthcheck succeeded
-                                if [ "$HEALTH" = "healthy" ]; then
-                                    echo "$CONTAINER is healthy."
-                                    return 0
-                                fi
-                                sleep $SLEEP_SECONDS
-                            done
-                            echo "ERROR: $CONTAINER did not become healthy."
-                            return 1
+                                commit=$(git rev-parse --short=12 HEAD)
+                                mkdir -p reports/nexus
+                                for service in $APP_SERVICES; do
+                                    repository="$NEXUS_DOCKER_REGISTRY/buy02/$service"
+                                    image="$repository:g$commit-b$BUILD_NUMBER"
+                                    docker tag "$service:$BUILD_NUMBER" "$image"
+                                    digest=$(python3 scripts/nexus/images.py push-digest \\
+                                        --loopback-connect-host nexus.buy02.test "$image")
+                                    echo "Published $image@$digest" >&2
+                                    printf '%s %s@%s\\n' "$service" "$repository" "$digest"
+                                done > "reports/nexus/release-$BUILD_NUMBER.images"
+                            '''
                         }
-                        # ==================================
-                        # Check whole platform
-                        # ==================================
-                        health_check() {
-                            for SERVICE in product-mongodb media-mongodb user-mongodb order-mongodb \\
-                                kafka discovery user-service product-service media-service order-service gateway frontend; do
-                                CONTAINER_ID=$(APP_IMAGE_TAG="${BUILD_NUMBER}" docker compose \\
-                                    -p "${DEPLOY_PROJECT:-buy01}" --env-file "$ENV_FILE" \\
-                                    ps --all --quiet "$SERVICE") || return 1
-                                [ -n "$CONTAINER_ID" ] || { echo "Missing service: $SERVICE"; return 1; }
-                                check_container "$CONTAINER_ID" || return 1
-                            done
-                            return 0
+                    }
+                }
+
+                stage('Prepare Deployment Files') {
+                    steps {
+                        withCredentials([
+                            file(credentialsId: 'gateway-p12', variable: 'P12_FILE'),
+                            file(credentialsId: 'gateway-crt', variable: 'CRT_FILE'),
+                            file(credentialsId: 'gateway-key', variable: 'KEY_FILE')
+                        ]) {
+                            sh '''
+                                set +x
+                                cert_dir="/var/jenkins_home/deploy-secrets/${DEPLOY_PROJECT:-buy01}/certs"
+                                mkdir -p "$cert_dir"
+                                install -m 600 "$P12_FILE" "$cert_dir/gateway-keystore.p12"
+                                install -m 644 "$CRT_FILE" "$cert_dir/gateway-keystore.crt"
+                                install -m 600 "$KEY_FILE" "$cert_dir/gateway-keystore.key"
+
+                                if [ -n "${DEPLOY_CERT_VOLUME:-}" ]; then
+                                    docker volume create "$DEPLOY_CERT_VOLUME" > /dev/null
+                                    tar -C "$cert_dir" -cf - gateway-keystore.p12 gateway-keystore.crt gateway-keystore.key |
+                                        docker run --rm -i --network none --entrypoint tar \\
+                                            -v "$DEPLOY_CERT_VOLUME:/certs" nginx:alpine --no-same-owner -xf - -C /certs
+                                fi
+                                if [ -n "${DEPLOY_MONGO_INIT_VOLUME:-}" ]; then
+                                    docker volume create "$DEPLOY_MONGO_INIT_VOLUME" > /dev/null
+                                    tar -C docker/mongo -cf - init-mongo.js |
+                                        docker run --rm -i --network none --entrypoint tar \\
+                                            -v "$DEPLOY_MONGO_INIT_VOLUME:/init" nginx:alpine --no-same-owner -xf - -C /init
+                                fi
+                            '''
                         }
-                        # ==========================================
-                        # Check NEW release
-                        # ==========================================
-                        echo ""
-                        echo "================================"
-                        echo "Checking release #${BUILD_NUMBER}"
-                        echo "================================"
-                        if health_check; then
-                            echo ""
-                            echo "================================"
-                            echo "RELEASE HEALTHY"
-                            echo "Release #${BUILD_NUMBER}"
-                            echo "================================"
-                            # Save current release as last good release
-                            mkdir -p "$(dirname "$RELEASE_FILE")"
-                            echo "${BUILD_NUMBER}" > "$RELEASE_FILE"
-                            echo "Saved release #${BUILD_NUMBER} as last successful release."
-                            exit 0
-                        fi
-                        # ==========================================
-                        # New release failed
-                        # ==========================================
-                        echo ""
-                        echo "================================"
-                        echo "RELEASE FAILED"
-                        echo "Release #${BUILD_NUMBER}"
-                        echo "================================"
-                        # ==========================================
-                        # Check if a previous release exists
-                        # ==========================================
-                        if [ ! -f "$RELEASE_FILE" ]; then
-                            echo "No previous successful release exists."
-                            echo "Rollback cannot be performed."
-                            exit 1
-                        fi
-                        PREVIOUS_RELEASE=$(cat "$RELEASE_FILE")
-                        echo ""
-                        echo "Previous successful release: #$PREVIOUS_RELEASE"
-                        echo "Starting automatic rollback..."
-                        # ==========================================
-                        # Rollback deployment
-                        # ==========================================
-                        APP_IMAGE_TAG=$PREVIOUS_RELEASE \\
-                        docker compose \\
-                            -p "${DEPLOY_PROJECT:-buy01}" \\
-                            --env-file "$ENV_FILE" \\
-                            up -d
-                        echo ""
-                        echo "Rollback deployment started."
-                        echo "Checking rollback health..."
-                        # ==========================================
-                        # Verify rollback
-                        # ==========================================
-                        if health_check; then
-                            echo ""
-                            echo "================================"
-                            echo "ROLLBACK SUCCESSFUL"
-                            echo ""
-                            echo "Failed release: #${BUILD_NUMBER}"
-                            echo "Running release: #$PREVIOUS_RELEASE"
-                            echo "================================"
-                        else
-                            echo ""
-                            echo "================================"
-                            echo "ROLLBACK FAILED"
-                            echo ""
-                            echo "Manual intervention required."
-                            echo "================================"
-                        fi
-                        # Important:
-                        # the current Jenkins build must remain FAILED
-                        # because the new release itself failed.
-                        exit 1
-                    '''
+                    }
+                }
+
+                stage('Deploy') {
+                    steps {
+                        withCredentials([
+                            file(credentialsId: 'buy01-env', variable: 'ENV_FILE'),
+                            string(credentialsId: 'nexus-docker-registry', variable: 'NEXUS_DOCKER_REGISTRY'),
+                            usernamePassword(credentialsId: 'nexus-ci', usernameVariable: 'NEXUS_CI_USERNAME', passwordVariable: 'NEXUS_CI_PASSWORD')
+                        ]) {
+                            sh '''
+                                set +x
+                                project="${DEPLOY_PROJECT:-buy01}"
+                                state="/var/jenkins_home/deploy-secrets/$project"
+                                manifest="reports/nexus/release-$BUILD_NUMBER.images"
+                                set -eu
+                                DOCKER_CONFIG=$(mktemp -d)
+                                export DOCKER_CONFIG
+                                trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+                                node jenkins-lab/check-deploy-env.mjs "$ENV_FILE"
+                                printf '%s\\n' "$NEXUS_CI_PASSWORD" |
+                                    docker login --username "$NEXUS_CI_USERNAME" --password-stdin "$NEXUS_DOCKER_REGISTRY"
+
+                                pull_images() {
+                                    test -r "$2" && test -s "$2" || { echo "Missing, empty or unreadable release manifest: $2" >&2; return 1; }
+                                    while read -r service image; do
+                                        docker pull "$image" || { echo "Failed to pull $image" >&2; return 1; }
+                                        docker tag "$image" "$service:$1" || { echo "Failed to tag $service:$1" >&2; return 1; }
+                                    done < "$2"
+                                }
+
+                                deploy() {
+                                    APP_IMAGE_TAG="$1" docker compose -p "$project" --env-file "$ENV_FILE" \\
+                                        up -d --pull never --wait --wait-timeout 300
+                                }
+
+                                pull_images "$BUILD_NUMBER" "$manifest" || { echo 'Image preparation failed; deployment aborted.' >&2; exit 1; }
+                                if deploy "$BUILD_NUMBER"; then
+                                    mkdir -p "$state/releases"
+                                    cp "$manifest" "$state/releases/"
+                                    printf '%s\\n' "$BUILD_NUMBER" > "$state/last-successful-release.tmp"
+                                    mv "$state/last-successful-release.tmp" "$state/last-successful-release"
+                                    exit 0
+                                fi
+
+                                echo "Deployment failed for build $BUILD_NUMBER"
+                                if [ ! -r "$state/last-successful-release" ]; then
+                                    echo 'Rollback unavailable because no healthy release is recorded.'
+                                    exit 1
+                                fi
+                                previous=$(cat "$state/last-successful-release")
+                                case "$previous" in
+                                    ''|0*|*[!0-9]*) echo 'Invalid rollback release number.'; exit 1 ;;
+                                esac
+
+                                previous_manifest="$state/releases/release-$previous.images"
+                                if [ -f "$previous_manifest" ]; then
+                                    pull_images "$previous" "$previous_manifest" || { echo 'Rollback image preparation failed.' >&2; exit 1; }
+                                elif [ -f "$state/releases/release-$previous.json" ]; then
+                                    node -e '
+                                        const { images } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+                                        for (const { service, repository, digest } of images) {
+                                            console.log(service, repository + "@" + digest);
+                                        }
+                                    ' "$state/releases/release-$previous.json" > "$DOCKER_CONFIG/previous.images"
+                                    pull_images "$previous" "$DOCKER_CONFIG/previous.images" || { echo 'Rollback image preparation failed.' >&2; exit 1; }
+                                else
+                                    echo "Rollback manifest missing for build $previous: $previous_manifest (or legacy .json)" >&2
+                                    exit 1
+                                fi
+                                if ! deploy "$previous"; then
+                                    echo "Rollback to build $previous failed to restore healthy services." >&2
+                                    exit 1
+                                fi
+                                echo "Rolled back to build $previous"
+                                exit 1
+                            '''
+                        }
+                    }
                 }
             }
         }
     }
 
-    // ========================================
-    // Final Pipeline Actions
-    // ========================================
     post {
-        success {
-            echo """
-            ==========================================
-            PIPELINE SUCCESS
-            Release #${BUILD_NUMBER}
-            completed successfully. See the deployment
-            and health-check stages for release status.
-            Images:
-            product-service:${BUILD_NUMBER}
-            user-service:${BUILD_NUMBER}
-            media-service:${BUILD_NUMBER}
-            order-service:${BUILD_NUMBER}
-            gateway:${BUILD_NUMBER}
-            discovery:${BUILD_NUMBER}
-            frontend:${BUILD_NUMBER}
-            ==========================================
-            """
-            script {
-                if (env.CI_NOTIFY_EMAIL?.trim()) {
-                    try {
-                        mail to: env.CI_NOTIFY_EMAIL,
-                         subject: "SUCCESS: Build #${BUILD_NUMBER}",
-                         body: """
-                         Hello Team,
-                         Build #${BUILD_NUMBER} completed successfully.
-                         Check the deployment stage for release health results.
-                         Regards,
-                         Jenkins CI/CD
-                         """
-                    } catch (Exception e) {
-                        echo "Email notification could not be delivered; check SMTP configuration."
-                    }
-                }
-            }
-        }
-        failure {
-            echo """
-            ==========================================
-            PIPELINE FAILED
-            Build #${BUILD_NUMBER}
-            The release failed.
-            If a previous successful release existed,
-            the pipeline attempted an automatic rollback.
-            Check the Jenkins logs for details.
-            ==========================================
-            """
-            script {
-                if (env.CI_NOTIFY_EMAIL?.trim()) {
-                    try {
-                        mail to: env.CI_NOTIFY_EMAIL,
-                         subject: "❌ FAILURE: Build #${BUILD_NUMBER}",
-                         body: """
-                         Attention Team,
-                         Build #${BUILD_NUMBER} has FAILED.
-                         Rollback may have been attempted if post-deploy health checks failed.
-                         Regards,
-                         Jenkins CI/CD
-                         """
-                    } catch (Exception e) {
-                        echo "Email notification could not be delivered; check SMTP configuration."
-                    }
-                }
-            }
-        }
         always {
-            // Archive and publish JUnit test reports for all microservices
-            archiveArtifacts artifacts: '**/target/site/jacoco/**, frontend/coverage/frontend/**', allowEmptyArchive: true
-            junit testResults: '**/target/surefire-reports/*.xml', allowEmptyResults: true
-            echo 'Pipeline finished.'
+            script {
+                if (env.WORKSPACE) {
+                    archiveArtifacts artifacts: '**/target/site/jacoco/**, frontend/coverage/frontend/**, reports/nexus/release-*.images',
+                        allowEmptyArchive: true
+                    junit testResults: '**/target/surefire-reports/*.xml', allowEmptyResults: true
+                }
+            }
+        }
+        cleanup {
+            script {
+                if (env.CI_NOTIFY_EMAIL?.trim() && (currentBuild.currentResult in ['SUCCESS', 'FAILURE'])) {
+                    try {
+                        mail to: env.CI_NOTIFY_EMAIL, subject: "Jenkins build #${env.BUILD_NUMBER} ${currentBuild.currentResult}",
+                            body: "See ${env.BUILD_URL} for details."
+                    } catch (Exception ignored) {
+                        echo 'Email notification could not be delivered.'
+                    }
+                }
+            }
         }
     }
 }
